@@ -263,22 +263,7 @@ class Fakes:
             (directory / RAOP_MODULE).write_bytes(b"\x7fELF fake module")
         self.binds.append((directory, RAOP_DIR))
 
-    def spawn(self, tool, *args):
-        """Starts `tool` like run() (without binds) and does not wait for it."""
-        return subprocess.Popen(
-            helper(tool) + list(args),
-            env=self.env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=self.root,
-        )
-
-    def release(self, gate):
-        """Lets the fake call that holds `gate` answer."""
-        (self.fake / ("release-" + gate)).write_text("")
-
-    def run(self, tool, *args, env=None, timeout=60):
+    def _argv(self, tool, *args):
         argv = helper(tool) + list(args)
         if self.binds:
             steps = [
@@ -303,8 +288,31 @@ class Fakes:
                 "sh",
                 *argv,
             ]
+        return argv
+
+    def spawn(self, tool, *args, env=None):
+        """Starts `tool` like run() and does not wait for it."""
+        return subprocess.Popen(
+            self._argv(tool, *args),
+            env={**self.env, **(env or {})},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=self.root,
+        )
+
+    def release(self, gate):
+        """Lets the fake call that holds `gate` answer."""
+        (self.fake / ("release-" + gate)).write_text("")
+
+    def run(self, tool, *args, env=None, timeout=60):
         return subprocess.run(
-            argv, env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=timeout, cwd=self.root
+            self._argv(tool, *args),
+            env={**self.env, **(env or {})},
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=self.root,
         )
 
 

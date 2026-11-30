@@ -350,6 +350,7 @@ ShellRoot {
       ev.mouseMove(next, next.width / 2, next.height / 2, -1, Qt.NoButton, Qt.NoModifier)
       eq(view.cursorKey, "source:1", "the pointer moves the cursor to the second input")
       eq(keysLooks(view).length, 0, "after the pointer moved, nothing draws the keys' border")
+      inlineVolumeClicks(ev, next)
     }
     // The pointer back off the list, so later steps keep their cursor when
     // the list moves.
@@ -357,11 +358,63 @@ ShellRoot {
     ev.destroy()
   }
 
+  // Clicking anywhere inside a revealed inline DeviceVolume (the slider, the
+  // percentage label, the gap between them, or when volume is unavailable)
+  // must never fall through to AudioRow.activated().
+  function inlineVolumeClicks(ev, row) {
+    var vol = findType(row, function (item) {
+      return item.revealed !== undefined && item.available !== undefined
+    })
+    var slider = findType(vol, function (item) {
+      return item.mini === true
+    })
+    var rowPercent = findType(vol, function (item) {
+      return item.textFormat !== undefined
+    })
+    var rowLabel = findType(row, function (item) {
+      return item.elide === Text.ElideRight
+    })
+    check(vol !== null && slider !== null && rowPercent !== null && rowLabel !== null, "fixture: inline volume parts found")
+    if (!vol || !slider || !rowPercent || !rowLabel)
+      return
+    var activations = 0
+    var moved = []
+    row.activated.connect(function () {
+      activations++
+    })
+    row.volumeMoved.connect(function (value) {
+      moved.push(value)
+    })
+    eq(vol.revealed, true, "fixture: hovered row reveals DeviceVolume")
+    eq(row.volumeAvailable, false, "fixture: fake row starts without volume")
+    ev.mouseClick(slider, slider.width / 2, slider.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+    eq(activations, 0, "clicking an unavailable inline slider does not activate the row")
+    ev.mouseClick(rowPercent, rowPercent.width / 2, rowPercent.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+    eq(activations, 0, "clicking an unavailable inline percentage does not activate the row")
+    row.volumeAvailable = true
+    row.volume = 0.5
+    eq(slider.enabled, true, "fixture: available revealed inline slider is enabled")
+    ev.mouseClick(slider, slider.width * 0.8, slider.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+    eq(moved.length, 1, "clicking the inline slider moves the row volume")
+    eq(activations, 0, "clicking the inline slider does not activate the row")
+    ev.mouseClick(rowPercent, rowPercent.width / 2, rowPercent.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+    eq(activations, 0, "clicking the inline percentage label does not activate the row")
+    var gapX = slider.x < rowPercent.x ? slider.x + slider.width + FoamyStyle.gap / 2 : rowPercent.x + rowPercent.width + FoamyStyle.gap / 2
+    ev.mouseClick(vol, gapX, vol.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+    eq(activations, 0, "clicking the inline volume gap does not activate the row")
+    ev.mouseClick(rowLabel, 4, rowLabel.height / 2, Qt.LeftButton, Qt.NoModifier, -1)
+    eq(activations, 1, "clicking the row label activates the row")
+  }
+
   function stepTwoSettings() {
     var first = panels.itemAt(0)
     var view = first.popup.bodyItem
     shell.keysBorder(view)
     eq(view.LayoutMirroring.enabled, shell.lang === "ar", "popup body mirrors in RTL only")
+    keys.emitTextKey(view, "s", Qt.AltModifier)
+    eq(first.editingSettings, false, "Alt+S does not open Settings")
+    keys.emitTextKey(view, "o", Qt.AltModifier)
+    eq(view.outputExpanded, false, "Alt+O does not toggle Output")
     shell.key(view, "s")
     eq(first.editingSettings, true, "s opens Settings")
     eq(view.blocked, true, "settings page owns the keys")
@@ -490,8 +543,34 @@ ShellRoot {
       ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
       ev.destroy()
       eq(first.opened, false, "Esc closes the popup opened again after Settings")
-      shell.volumeSink()
+      shell.firewallFailedStart()
     }, "opened again, the list has the keys")
+  }
+
+  // Firewall state and process live once on AudioService across all monitor
+  // panels, and a command that fails to start settles through onRunningChanged.
+  function firewallFailedStart() {
+    var proc = Audio.AudioService.firewallProcess
+    check(proc !== null && proc !== undefined, "firewall process lives on AudioService singleton")
+    if (!proc) {
+      shell.volumeSink()
+      return
+    }
+    Audio.AudioService.firewallState = ""
+    Audio.AudioService.firewallMessage = ""
+    proc.pending = true
+    proc.command = ["/nonexistent/foamy-audio-ufw-helper"]
+    proc.running = true
+    wait.waitFor(function () {
+      return !Audio.AudioService.firewallBusy && panels.itemAt(0).firewallState !== ""
+    }, 5000, function (ok) {
+      if (ok) {
+        eq(panels.itemAt(0).firewallState, "error", "failed firewall start settles to error")
+        eq(panels.itemAt(1).firewallState, "error", "second monitor panel shares firewallState")
+        eq(panels.itemAt(2).statusObject().firewall, "error", "third monitor panel status shares firewallState")
+      }
+      shell.volumeSink()
+    }, "failed firewall start settles")
   }
 
   // tests/runtime.py compares the name with the number of runs the fake

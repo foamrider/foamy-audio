@@ -30,12 +30,9 @@ AudioView.qml: block-scope-var-declaration: var declaration in block scope is ho
 AudioView.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var row = cursorRow()
 AudioView.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var row = cursorRow()
 Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | for (var i = 0; i < candidates.length; i++) {
-Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | for (var i = 0; i < peers.length; i++)
 Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var entry = DesktopEntries.byId(name) || DesktopEntries.heuristicLookup(name)
 Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var found = entry ? appIconSource(entry.icon) : ""
 Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var name = String(candidates[i]).replace(/\.desktop$/, "")
-Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var peers = AudioService.airplayPeers
-Panel.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var result = JSON.parse(firewallOutput.text)
 Panel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | fixedWidth: root.vertical ? -1 : Math.max(Style.bar.iconSlot, barContent.implicitWidth + Style.bar.iconSlot - Style.bar.iconCanvas)
 Panel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | height: Style.bar.iconCanvas
 Panel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | width: Style.bar.iconCanvas

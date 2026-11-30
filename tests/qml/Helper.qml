@@ -18,8 +18,9 @@ ShellRoot {
   id: shell
   readonly property string mode: Quickshell.env("FOAMY_MODE") || "helper"
   readonly property var service: Audio.AudioService
-  // The scene's only panel, in a Loader so that the last step can remove it.
-  readonly property var panel: panelLoader.item
+  // Two panels (as on two monitors), in a Loader so the last step can remove them.
+  readonly property var panel: panelLoader.item ? panelLoader.item.first : null
+  readonly property var secondPanel: panelLoader.item ? panelLoader.item.second : null
   readonly property var view: panel ? panel.popup.bodyItem : null
   property int checks: 0
   property int failures: 0
@@ -94,13 +95,28 @@ ShellRoot {
       id: panelLoader
       x: 1200
       y: 4
-      sourceComponent: Audio.Panel {
-        bar: mockBar
-        moduleName: "foamy.audio"
-        settings: ({
-            id: "foamy.audio",
-            showPercentage: true
-          })
+      sourceComponent: Item {
+        property alias first: firstMonitorPanel
+        property alias second: secondMonitorPanel
+        Audio.Panel {
+          id: firstMonitorPanel
+          bar: mockBar
+          moduleName: "foamy.audio"
+          settings: ({
+              id: "foamy.audio",
+              showPercentage: true
+            })
+        }
+        Audio.Panel {
+          id: secondMonitorPanel
+          x: 80
+          bar: mockBar
+          moduleName: "foamy.audio"
+          settings: ({
+              id: "foamy.audio",
+              showPercentage: true
+            })
+        }
       }
     }
   }
@@ -200,11 +216,13 @@ ShellRoot {
     var apply = findNamed(view, "audioFirewallApply")
     eq(apply ? apply.enabled : null, true, "Apply is enabled once speakers are found")
     firewall("verify", wideRule)
-    // The fake holds verify: Apply meanwhile is ignored.
+    // The fake holds verify: Apply meanwhile (on either monitor) is ignored.
     until(function () {
       return panel.firewallBusy
     }, 5000, function () {
+      eq(secondPanel.firewallBusy, true, "second monitor panel shares firewallBusy")
       view.firewall("open")
+      secondPanel.firewallAction("open")
       release("verify")
     }, "verify runs")
   }
@@ -212,6 +230,9 @@ ShellRoot {
     eq(panel.firewallState, "wide", "verify reports the wide rule")
     eq(panel.firewallLegacy, true, "the wide rule is the legacy one")
     eq(panel.firewallMessage, "Ports are open to every network. Remove the rule, then apply to limit it to this network.", "the wide-rule text")
+    eq(secondPanel.firewallState, "wide", "second monitor panel shares firewallState")
+    eq(secondPanel.firewallLegacy, true, "second monitor panel shares firewallLegacy")
+    eq(secondPanel.firewallMessage, panel.firewallMessage, "second monitor panel shares firewallMessage")
     translated(panel.firewallMessage, "the wide-rule text")
     readsOnPopup(FoamyI18n.t(panel.firewallMessage), Commons.Color.urgent, 1, "the wide-rule text")
     firewall("remove", removed)

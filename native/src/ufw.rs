@@ -10,10 +10,14 @@
 
 use std::ffi::OsString;
 use std::net::IpAddr;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
+use foamy_helper::lock::FileLock;
 use foamy_helper::{Failure, json};
 use serde_json::{Map, Value, json};
 
@@ -28,6 +32,9 @@ const PKEXEC: &str = "/usr/bin/pkexec";
 const UFW: &str = "/usr/bin/ufw";
 const CANCELLED: &str = "Administrator authorization was cancelled or denied.";
 const MAX_RECORD: u64 = 1 << 20;
+/// How long `open` or `remove` waits for an earlier UFW command holding the
+/// record lock. One elevated UFW run may wait up to 120 s for authorization.
+const LOCK_WAIT: Duration = Duration::from_secs(130);
 const USAGE: &str = "usage: foamy-audio-helper ufw {verify,open,remove} [--peer PEER] [--legacy]";
 const REPLY: &str = "REPLY";
 
@@ -248,14 +255,49 @@ pub fn read_rules(path: &Path) -> Vec<Scope> {
     }
 }
 
-fn write_rules(path: &Path, rules: &[Scope]) -> Result<(), String> {
+fn lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(parent)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
+    Ok(())
+}
+
+/// Serializes `firewall.json` read-modify-write operations across concurrent
+/// helper processes. A blocked `flock` on its own thread wakes as soon as the
+/// holder exits; if `timeout` runs out, that thread stays blocked until exit.
+fn lock_record(path: &Path) -> Result<FileLock, String> {
+    lock_record_within(path, LOCK_WAIT)
+}
+
+fn lock_record_within(path: &Path, timeout: Duration) -> Result<FileLock, String> {
+    ensure_parent(path)?;
+    let lock = lock_path(path);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(FileLock::exclusive(&lock)));
+    match receiver.recv_timeout(timeout) {
+        Ok(locked) => locked.map_err(|error| error.to_string()),
+        Err(_) => Err(format!(
+            "another UFW command did not finish within {} seconds",
+            timeout.as_secs()
+        )),
+    }
+}
+
+fn write_rules(path: &Path, rules: &[Scope]) -> Result<(), String> {
+    ensure_parent(path)?;
     let payload = json!({"rules": rules.iter().map(Scope::to_json).collect::<Vec<_>>()});
     foamy_helper::fs::write_atomic(path, payload.to_string().as_bytes(), 0o600)
         .map_err(|error| error.to_string())
@@ -622,6 +664,7 @@ pub fn apply(
             scopes.push(scope);
         }
     }
+    let _lock = lock_record(path)?;
     let mut recorded = read_rules(path);
     let mut details = Vec::new();
     // One authorization per network; nearly always a single home subnet.
@@ -639,6 +682,7 @@ pub fn apply(
 }
 
 pub fn remove(legacy: bool, ufw: &mut dyn Runner, path: &Path) -> Result<Value, String> {
+    let _lock = lock_record(path)?;
     let mut recorded = read_rules(path);
     if recorded.is_empty() && !legacy {
         return Ok(
@@ -1105,7 +1149,7 @@ mod tests {
     fn ufw_failures() {
         for code in [126, 127] {
             let mut ufw = Script::new().fail(code, "");
-            // Panel.qml shows "Authorization cancelled or denied." only for this exact text.
+            // AudioService.qml shows "Authorization cancelled or denied." only for this exact text.
             assert_eq!(
                 run_ufw(&mut ufw, &STATUS_COMMAND).unwrap_err(),
                 "Administrator authorization was cancelled or denied."
@@ -1134,5 +1178,32 @@ mod tests {
             "nopeers"
         );
         assert!(nothing.calls.is_empty());
+    }
+
+    #[test]
+    fn record_lock_refuses_symlinks_and_timeouts() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("foamy-audio-ufw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("foamy-audio/firewall.json");
+        ensure_parent(&record).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"").unwrap();
+        let lock = lock_path(&record);
+        symlink(&target, &lock).unwrap();
+        let mut local =
+            Script::new().ok(r#"[{"dst":"198.51.100.7","gateway":"192.0.2.1","dev":"wlan0"}]"#);
+        let mut ufw = Script::new();
+        assert!(apply(&[ip("198.51.100.7")], &mut local, &mut ufw, &record).is_err());
+        assert!(remove(true, &mut ufw, &record).is_err());
+        assert!(ufw.calls.is_empty() && !record.exists());
+        std::fs::remove_file(&lock).unwrap();
+        let held = FileLock::exclusive(&lock).unwrap();
+        let err = lock_record_within(&record, Duration::from_millis(40)).unwrap_err();
+        assert!(err.contains("did not finish"), "{err}");
+        drop(held);
+        let _ = lock_record_within(&record, Duration::from_secs(1)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

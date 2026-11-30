@@ -92,9 +92,9 @@ scanned('ufw.rs error_message', errorMessage, ['=> '], ['Could not apply UFW rul
 scanned('ufw.rs', ufw, ['"state": "error", "message": '], ['Could not complete the UFW check.']);
 
 // The firewall texts Settings shows for each state.
-const panel = fs.readFileSync(path.join(root, 'Panel.qml'), 'utf8');
-const messages = panel.match(/firewallMessages: \(\{([^}]*)\}\)/);
-assert.ok(messages, 'Panel.qml firewallMessages not found');
+const service = fs.readFileSync(path.join(root, 'AudioService.qml'), 'utf8');
+const messages = service.match(/firewallMessages: \(\{([^}]*)\}\)/);
+assert.ok(messages, 'AudioService.qml firewallMessages not found');
 const values = [...messages[1].matchAll(/: "((?:[^"\\]|\\.)+)"/g)].map(m => m[1]);
 assert.ok(values.length >= 10, `firewallMessages has ${values.length} texts`);
-for (const text of values) assert.ok(Object.hasOwn(en, text), `Panel.qml firewallMessages: missing catalog entry ${text}`);
+for (const text of values) assert.ok(Object.hasOwn(en, text), `AudioService.qml firewallMessages: missing catalog entry ${text}`);

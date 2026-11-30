@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blackbox import CANCELLED, PKEXEC, UFW, Fakes, needs_namespace, reply  # noqa: E402
+from test_airplay_bridge import wait_until, waits_for_lock  # noqa: E402
 
 LAN = {"interface": "wlan0", "network": "192.0.2.0/24"}
 RULE = ["in", "on", "wlan0", "proto", "udp", "from", "192.0.2.0/24", "to", "any", "port", "6001:6002"]
@@ -42,6 +43,18 @@ class UfwTest(unittest.TestCase):
 
     def ufw(self, *args, env=None):
         return self.fakes.run("ufw", *args, env=env)
+
+    def spawn_ufw(self, *args):
+        process = self.fakes.spawn("ufw", *args)
+
+        def end():
+            if process.poll() is None:
+                process.kill()
+            if process.stdout and not process.stdout.closed:
+                process.communicate()
+
+        self.addCleanup(end)
+        return process
 
     def pkexec_calls(self):
         calls = self.fakes.calls("pkexec")
@@ -213,6 +226,29 @@ class UfwTest(unittest.TestCase):
             json.loads(self.record.read_text()),
             {"rules": [{"interface": "eth0", "network": "10.0.0.0/8"}, routed, LAN]},
         )
+
+    def test_concurrent_apply_preserves_both_recorded_rules(self):
+        self.fakes.routes({**ON_LINK, "198.51.100.7": {"dst": "198.51.100.7", "gateway": "192.0.2.1", "dev": "wlan0"}})
+        self.fakes.queue("pkexec", {"hold": "first", "stdout": "Rule added\n"}, "Rule added\n")
+        first = self.spawn_ufw("open", "--peer", "192.0.2.39")
+        wait_until(lambda: len(self.fakes.calls("pkexec")) == 1, "first open reaches pkexec")
+        second = self.spawn_ufw("open", "--peer", "198.51.100.7")
+        lock = Path(str(self.record) + ".lock")
+        wait_until(
+            lambda: second.poll() is not None or waits_for_lock(second.pid, lock),
+            "second open waits on the record lock or finishes",
+        )
+        waited = second.poll() is None
+        pkexec_while_held = len(self.fakes.calls("pkexec"))
+        self.fakes.release("first")
+        first_out, first_err = first.communicate(timeout=60)
+        second_out, second_err = second.communicate(timeout=60)
+        self.assertEqual(first.returncode, 0, first_out + first_err)
+        self.assertEqual(second.returncode, 0, second_out + second_err)
+        routed = {"interface": "wlan0", "network": "198.51.100.7/32"}
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": [LAN, routed]})
+        self.assertTrue(waited, "second open ran before the first released the record lock")
+        self.assertEqual(pkexec_while_held, 1)
 
     def test_apply_without_speakers_asks_for_nothing(self):
         result = self.ufw("open")

@@ -211,7 +211,9 @@ PanelKeyCatcher {
   onTabRequested: function (direction) {
     audio.switchPanel(direction)
   }
-  onTextKey: function (text) {
+  onTextKey: function (text, modifiers) {
+    if (!cursor.plain(modifiers))
+      return
     var key = String(text).toLowerCase()
     if (key === "s")
       audio.openSettings()
@@ -229,6 +231,7 @@ PanelKeyCatcher {
 
   // The firewall action the buttons last started (its button spins while busy).
   property string firewallPending: ""
+  readonly property string activeFirewallPending: audio.firewallPending || firewallPending
   function firewall(action) {
     if (audio.firewallBusy)
       return
@@ -511,7 +514,7 @@ PanelKeyCatcher {
           focusable: true
           text: FoamyI18n.t("Verify")
           iconName: "check"
-          busy: view.audio.firewallBusy === true && view.firewallPending === "verify"
+          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "verify"
           actionEnabled: !view.audio.firewallBusy
           tooltipText: FoamyI18n.t("Read the UFW rules")
           onClicked: view.firewall("verify")
@@ -521,7 +524,7 @@ PanelKeyCatcher {
           focusable: true
           kind: "primary"
           text: FoamyI18n.t("Apply")
-          busy: view.audio.firewallBusy === true && view.firewallPending === "open"
+          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "open"
           actionEnabled: !view.audio.firewallBusy
           enabled: view.audio.airplayPeerCount > 0 && view.audio.firewallState !== "open"
           tooltipText: view.audio.airplayPeerCount > 0 ? FoamyI18n.tn("Allow the network of %1 speakers", view.audio.airplayPeerCount) : FoamyI18n.t("No AirPlay speakers found yet.")
@@ -536,7 +539,7 @@ PanelKeyCatcher {
           kind: "destructive"
           text: FoamyI18n.t("Remove")
           iconName: "trash"
-          busy: view.audio.firewallBusy === true && view.firewallPending === "remove"
+          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "remove"
           actionEnabled: !view.audio.firewallBusy
           tooltipText: FoamyI18n.t("Remove the rules Foamy Audio added")
           onClicked: view.firewall("remove")

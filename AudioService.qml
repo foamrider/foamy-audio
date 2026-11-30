@@ -13,9 +13,10 @@ import "kit/FoamyNative.js" as FoamyNative
 
 // Audio state shared by every Foamy Audio bar instance (4.5 draws one bar per
 // monitor): the PipeWire device model, the volume sink behind any DSP sink,
-// platform node hiding and untyped inputs, and the AirPlay discovery
-// session. Panels join FoamyMember scope "audio"; an open popup raises demand,
-// which is what starts AirPlay discovery and the availability refresh.
+// platform node hiding and untyped inputs, the AirPlay discovery session and
+// the AirPlay firewall helper. Panels join FoamyMember scope "audio"; an open
+// popup raises demand, which starts AirPlay discovery and the availability
+// refresh.
 Singleton {
   id: root
 
@@ -724,6 +725,101 @@ Singleton {
       if (root.airplayScanState === "scanning" && root.rawWirelessAudioSinks.length === 0)
         root.stopAirplayDiscovery(null, true, "empty")
     }
+  }
+
+  // ---- Firewall (Settings → AirPlay firewall) ------------------------------
+  property string firewallState: ""
+  property string firewallMessage: ""
+  property bool firewallLegacy: false
+  property string firewallPending: ""
+  readonly property bool firewallBusy: firewallProc.running
+  readonly property alias firewallProcess: firewallProc
+  readonly property var firewallMessages: ({
+      open: "The speakers can reach PipeWire.",
+      wide: "Ports are open to every network. Remove the rule, then apply to limit it to this network.",
+      missing: "No rule lets the speakers in. Apply to allow this network.",
+      present: "A Foamy Audio rule exists. Find speakers to check it.",
+      conflict: "A blocking rule may affect AirPlay. Review the UFW rules.",
+      inactive: "UFW is inactive.",
+      applied: "Rule added for this network. Verify to check.",
+      removed: "Foamy Audio rules removed.",
+      none: "No Foamy Audio rules to remove.",
+      nopeers: "No AirPlay speakers found yet."
+    })
+
+  function firewallAction(action) {
+    if (firewallProc.running)
+      return
+    const command = [action]
+    if (action !== "remove") {
+      const peers = root.airplayPeers
+      for (let i = 0; i < peers.length; i++)
+        if (peers[i] && peers[i].address)
+          command.push("--peer", String(peers[i].address))
+    } else if (firewallLegacy) {
+      command.push("--legacy")
+    }
+    firewallPending = action
+    firewallState = ""
+    firewallMessage = ""
+    firewallProc.pending = true
+    firewallProc.command = FoamyNative.command(root.pluginDir, "foamy-audio-helper", ["ufw"].concat(command))
+    firewallProc.running = true
+  }
+
+  function finishFirewall(code, output, errors) {
+    if (!firewallProc.pending)
+      return
+    firewallProc.pending = false
+    if (FoamyNative.unavailable(code)) {
+      // No helper for this CPU: say so; firewall actions only run on request.
+      firewallState = "error"
+      firewallMessage = FoamyNative.UNAVAILABLE_TEXT
+      return
+    }
+    if (code < 0) {
+      firewallState = "error"
+      firewallMessage = "Could not complete the UFW check."
+      console.warn("Foamy Audio UFW: helper process failed to start")
+      return
+    }
+    try {
+      const result = JSON.parse(output)
+      if (!result || !result.state || typeof result.message !== "string" || typeof result.details !== "string")
+        throw new Error("Invalid UFW helper response")
+      firewallState = code === 0 ? String(result.state) : "error"
+      if (result.legacy !== undefined)
+        firewallLegacy = result.legacy === true
+      if (firewallState === "removed")
+        firewallLegacy = false
+      firewallMessage = result.details === "Administrator authorization was cancelled or denied." ? "Authorization cancelled or denied." : firewallMessages[firewallState] || result.message
+      if (code !== 0)
+        console.warn("Foamy Audio UFW:", result.details)
+    } catch (error) {
+      firewallState = "error"
+      firewallMessage = "Could not complete the UFW check."
+      console.warn("Foamy Audio UFW:", errors.trim() || String(error))
+    }
+  }
+
+  Process {
+    id: firewallProc
+    property bool pending: false
+    stdout: StdioCollector {
+      id: firewallOutput
+      waitForEnd: true
+    }
+    stderr: StdioCollector {
+      id: firewallErrors
+      waitForEnd: true
+    }
+    onExited: function (code) {
+      root.finishFirewall(code, firewallOutput.text, firewallErrors.text)
+    }
+    // After exited() pending is already false; without exited() (a command
+    // that could not start) Quickshell only flips running back to false.
+    onRunningChanged: if (!running)
+      root.finishFirewall(-1, "", "")
   }
 
   Component.onCompleted: {

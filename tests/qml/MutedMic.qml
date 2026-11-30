@@ -72,10 +72,15 @@ ShellRoot {
   FoamyWait {
     id: wait
   }
+  FoamyCursor {
+    id: keys
+  }
 
   QtObject {
     id: mock
     property bool opened: true
+    property int muteCalls: 0
+    property int settingsCalls: 0
     readonly property bool editingSettings: false
     readonly property real volumeStep: 0.05
     readonly property var displayAudioSinks: []
@@ -135,18 +140,23 @@ ShellRoot {
     function setNodeVolume(n, v, m) {
     }
     function toggleNodeMute(n) {
+      muteCalls++
     }
     function activate(kind, n) {
     }
     function setOutputVolume(v) {
     }
     function toggleOutputMute() {
+      muteCalls++
     }
     function toggleInputMute() {
+      muteCalls++
     }
     function toggleAllMuted() {
+      muteCalls++
     }
     function openSettings() {
+      settingsCalls++
     }
     function closeSettings() {
     }
@@ -292,6 +302,11 @@ ShellRoot {
       ev.destroy()
       check(footer.hovered && footer.hasCursor && footer.border.width === 0, "the pointer on Mute all: its cursor, no keys' border (hovered " + footer.hovered + ")")
     }
+    keys.emitTextKey(view, "m", Qt.AltModifier)
+    keys.emitTextKey(view, "s", Qt.AltModifier)
+    check(mock.muteCalls === 0 && mock.settingsCalls === 0, "Alt+M and Alt+S do not mute or open Settings: mute=" + mock.muteCalls + " settings=" + mock.settingsCalls)
+    keys.emitTextKey(view, "m")
+    check(mock.muteCalls === 1, "plain m mutes the cursor target: mute=" + mock.muteCalls)
     finish()
   }
 

@@ -13,11 +13,16 @@ Item {
   property string label: ""
   property real maximum: 1
   property real step: 0.01
-  readonly property bool dragging: slider.pressed
   signal moved(real value)
   implicitWidth: Commons.Style.space(114)
   implicitHeight: Commons.Style.space(26)
   opacity: !available || muted ? 0.5 : 1
+  // Keep clicks on the percentage, the gap or an unavailable slider off the
+  // row's TapHandler, which would otherwise mute apps or switch devices.
+  MouseArea {
+    anchors.fill: parent
+    enabled: root.revealed
+  }
   AudioSlider {
     id: slider
     anchors.left: parent.left
@@ -26,7 +31,7 @@ Item {
     anchors.verticalCenter: parent.verticalCenter
     mini: true
     revealed: root.revealed
-    enabled: root.available
+    enabled: root.available && (root.revealed || pressed)
     label: root.label
     to: root.maximum
     stepSize: root.step
