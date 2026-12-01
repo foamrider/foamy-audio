@@ -133,7 +133,18 @@ ShellRoot {
     eq(first.popup.bodyItem, null, "popup body is lazy")
     // An app's icon name is text from the app: never a remote image.
     eq(first.appIconSource("https://example.invalid/icon.png"), "", "a stream's icon name never becomes a remote image")
-    eq(String(first.appIconSource("/usr/share/icons/x.png")), "file:///usr/share/icons/x.png", "an absolute path becomes a file URL")
+    eq(String(first.appIconSource("/usr/share/icons/x.png")), "file:///usr/share/icons/x.png", "a desktop entry's absolute icon path becomes a file URL")
+    // A stream's own icon name never opens a file: a client could name a FIFO.
+    var unsafeIcons = ["/tmp/foamy-fifo", "file:///tmp/foamy-fifo", "../../tmp/foamy-fifo"]
+    unsafeIcons.forEach(function (icon) {
+      eq(String(first.streamIconSource({
+        ready: true,
+        name: "zz-foamy-no-such-app",
+        properties: {
+          "application.icon-name": icon
+        }
+      })), "", "a stream's icon name " + icon + " opens no file")
+    })
     // The bar tooltip carries the output's own name: bounded like FoamyText.tooltip.
     var button = findType(first, function (item) {
       return item.tooltipText !== undefined && item.labelVisible !== undefined

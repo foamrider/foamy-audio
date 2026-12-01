@@ -202,6 +202,8 @@ Panel {
       toggleNodeMute(node)
   }
 
+  // A desktop entry's Icon= may be an absolute path; a stream's own icon
+  // name never reaches this (see streamIconSource).
   function appIconSource(icon) {
     var value = String(icon || "")
     if (!value)
@@ -215,9 +217,10 @@ Panel {
 
   function streamIconSource(node) {
     var properties = Model.nodeProps(node)
-    var supplied = appIconSource(properties["application.icon-name"])
-    if (supplied)
-      return supplied
+    var supplied = properties["application.icon-name"]
+    var themed = Model.isThemeIconName(supplied) ? Quickshell.iconPath(supplied, true) : ""
+    if (themed)
+      return themed
     // Some streams omit an icon or desktop ID; resolve the installed app by
     // identity. Reading the list makes a binding re-run once the entries load.
     void DesktopEntries.applications.values
