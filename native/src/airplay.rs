@@ -209,26 +209,45 @@ fn valid_peer(peer: &Value) -> bool {
 fn valid_state(state: &State) -> bool {
     let id = |value: &Value| value.as_u64().is_some_and(|v| u32::try_from(v).is_ok());
     let text = |value: &Value| value.as_str().is_some_and(|s| !s.contains('\0'));
-    // A select without discovery can save routing fields alone. Ownership,
-    // when present, always needs both the identifier and its companion.
-    !state.is_empty()
-        && state.contains_key("owned") == state.contains_key("moduleId")
-        && state.contains_key("groupName") == state.contains_key("groupModuleId")
-        && state.iter().all(|(key, value)| match key.as_str() {
-            "moduleId" | "groupModuleId" => id(value),
-            "owned" => value.is_boolean(),
-            "groupName" => value.as_str().is_some_and(valid_group_name),
-            "selectedNames" => value.as_array().is_some_and(|names| {
-                names
+    // Both discovery writers (Python and Rust) save these five fields together.
+    // Select can also write a routing record before discovery starts.
+    let discovery = state.contains_key("moduleId");
+    let restore = state.contains_key("restoreName");
+    let group = state.contains_key("groupName");
+    if state.contains_key("owned") != discovery
+        || state.contains_key("peers") != discovery
+        || (discovery && !restore)
+        || state.contains_key("restoreId") != restore
+        || state.contains_key("groupModuleId") != group
+    {
+        return false;
+    }
+    // Without a completed selection, only a discovery session or the pending
+    // group's ownership pair identifies a record.
+    if !state.contains_key("selectedNames") && !discovery && (!group || restore) {
+        return false;
+    }
+    state.iter().all(|(key, value)| match key.as_str() {
+        "moduleId" | "groupModuleId" => id(value),
+        "owned" => value.is_boolean(),
+        "groupName" => value.as_str().is_some_and(valid_group_name),
+        "selectedNames" => value.as_array().is_some_and(|names| {
+            group == (names.len() > 1)
+                && (!names.is_empty()
+                    || state
+                        .get("restoreName")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()))
+                && names
                     .iter()
                     .all(|v| text(v) && v.as_str().is_some_and(|s| s.starts_with("raop_sink.")))
-            }),
-            "restoreName" | "restoreId" => text(value),
-            "peers" => value
-                .as_array()
-                .is_some_and(|peers| peers.len() <= MAX_RECEIVERS && peers.iter().all(valid_peer)),
-            _ => false,
-        })
+        }),
+        "restoreName" | "restoreId" => text(value),
+        "peers" => value
+            .as_array()
+            .is_some_and(|peers| peers.len() <= MAX_RECEIVERS && peers.iter().all(valid_peer)),
+        _ => false,
+    })
 }
 
 fn read_state(path: &Path) -> Result<State, String> {

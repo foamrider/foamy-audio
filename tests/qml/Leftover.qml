@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import "harness"
 import "plugin" as Audio
+import "plugin/kit"
 
 // An AirPlay discovery session left behind by a shell that crashed with the
 // popup open: the fake helper's `status` reports it active (tests/runtime.py).
@@ -31,6 +32,11 @@ ShellRoot {
     property var properties: ({})
   }
 
+  FoamyMember {
+    id: member
+    scope: "audio"
+  }
+
   FoamyWait {
     id: wait
   }
@@ -43,6 +49,14 @@ ShellRoot {
     eq(service.wanted, false, "no popup wants discovery")
     eq(service.sink, null, "no default output offscreen")
     eq(service.airplayStopping, false, "no stop while the default output is unknown")
+    // An unsolicited startup status must survive the full eight-second empty-scan deadline.
+    wait.after(8500, bindLocal)
+  }
+
+  function bindLocal() {
+    eq(service.airplayDiscoveryActive, true, "unknown output preserves discovery past the scan deadline")
+    service.teardown()
+    eq(service.airplayDiscoveryActive, true, "unloading a panel leaves the unknown startup output alone")
     // PipeWire binds the default first, then supplies its name/properties.
     // A renamed RAOP sink can only be identified from those properties.
     service.sink = lateSink
@@ -86,11 +100,17 @@ ShellRoot {
     lateSink.ready = false
     lateSink.name = "living-room"
     service.sink = lateSink
+    wait.after(8500, bindAirplay)
+  }
+
+  function bindAirplay() {
+    eq(service.airplayDiscoveryActive, true, "unbound RAOP output survives the scan deadline")
     lateSink.properties = {
       "device.api": "raop"
     }
     lateSink.ready = true
     eq(service.airplayStopping, false, "late RAOP properties preserve the playing sink")
+
     service.sink = {
       name: "alsa_output.usb",
       id: 17,
@@ -99,7 +119,16 @@ ShellRoot {
     }
     wait.waitFor(function () {
       return !shell.service.airplayDiscoveryActive && !shell.service.airplayBusy
-    }, 10000, finished, "switching from AirPlay routes to the chosen local device")
+    }, 10000, requestScan, "switching from AirPlay routes to the chosen local device")
+  }
+
+  function requestScan() {
+    service.sink = null
+    service.applyAirplayStatus('{"ok":true,"active":true}')
+    member.demanding = true
+    wait.waitFor(function () {
+      return !shell.service.airplayDiscoveryActive && shell.service.airplayScanState === "empty"
+    }, 12000, finished, "an explicitly requested empty scan still times out")
   }
 
   function finished() {

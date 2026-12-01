@@ -483,7 +483,7 @@ Singleton {
   // do not leave mDNS browsing loaded. A selected AirPlay output stays.
   function teardown() {
     stopAirplayAfterStart = airplayStartProc.running
-    if (airplayDiscoveryActive && (!sink || readySink) && !airplayActive && !airplayStopProc.running) {
+    if (airplayDiscoveryActive && !awaitingStartupSink && (!sink || readySink) && !airplayActive && !airplayStopProc.running) {
       Quickshell.execDetached(airplayCommand(["stop", "--skip-restore"]))
       airplayDiscoveryActive = false
       airplayScanState = "idle"
@@ -618,7 +618,8 @@ Singleton {
       if (airplayDiscoveryActive) {
         airplayPeers = payload.peers && payload.peers.slice ? payload.peers.slice() : []
         selectedAirplayNames = payload.selectedNames || []
-        airplayScanState = rawWirelessAudioSinks.length > 0 ? "results" : "scanning"
+        // Only popup demand owns an empty-scan deadline. Startup status waits for the default sink.
+        airplayScanState = rawWirelessAudioSinks.length > 0 ? "results" : wanted ? "scanning" : "idle"
         if (airplayScanState === "scanning")
           airplayScanTimeout.restart()
       }

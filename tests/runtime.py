@@ -218,6 +218,8 @@ def run_leftover():
         "airplay status",
         "airplay stop --skip-restore",
         "airplay stop --restore-id 17 --restore-name alsa_output.usb",
+        "airplay status",
+        "airplay stop --skip-restore",
     ]:
         failures.append(f"FOAMY FAIL helper calls: {calls}")
     if r.host_commands():
