@@ -908,6 +908,15 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(reply(result), {"ok": False, "active": False, "error": "Connection refused"})
         self.assertEqual(self.state.read_text(), saved)
 
+    def test_start_and_stop_require_a_local_restore_target(self):
+        for verb in ("start", "stop"):
+            for name in ("raop_sink.kitchen", "foamy_airplay_group_7"):
+                with self.subTest(verb=verb, name=name):
+                    result = self.run_bridge(verb, "--restore-name", name)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.fakes.argvs(), [])
+                    self.assertFalse(self.state.exists())
+
     def test_unreadable_session_blocks_actions_and_preserves_ownership(self):
         complete = json.dumps(discovery_state(31, True)).encode()
         duplicates = dict(
@@ -926,6 +935,8 @@ class AirPlayBridgeTest(unittest.TestCase):
             (json.dumps(discovery_state(-1, True)).encode(), 0o600),
             (b'{"peers":[]}', 0o600),
             (json.dumps(duplicates).encode(), 0o600),
+            (json.dumps(discovery_state(31, True, "raop_sink.kitchen", "2")).encode(), 0o600),
+            (json.dumps(discovery_state(31, True, "foamy_airplay_group_7", "2")).encode(), 0o600),
             (b'{"groupModuleId":40,"groupName":"foamy_airplay_group_7"}', 0o600),
             (json.dumps({k: v for k, v in duplicates.items() if k != "selectedNames"}).encode(), 0o600),
             (b'{"restoreId":"2","restoreName":"raop_sink.kitchen","selectedNames":[]}', 0o600),

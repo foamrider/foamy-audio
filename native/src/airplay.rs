@@ -221,7 +221,10 @@ fn valid_state(state: &State) -> bool {
     if state.contains_key("owned") != discovery
         || state.contains_key("peers") != discovery
         || (discovery && !restore)
-        || (!discovery && restore && !state["restoreName"].as_str().is_some_and(local_output_name))
+        || (restore
+            && !state["restoreName"]
+                .as_str()
+                .is_some_and(|name| (discovery && name.is_empty()) || local_output_name(name)))
         || state.contains_key("restoreId") != restore
         || state.contains_key("groupModuleId") != group
     {
@@ -926,6 +929,9 @@ pub fn start(
     path: &Path,
     module_path: &Path,
 ) -> Result<Outcome, String> {
+    if !restore_name.is_empty() && !local_output_name(restore_name) {
+        return Err("A local restore output is required.".into());
+    }
     let current = read_state(path)?;
     let existing = match module_ids(runner)? {
         Ok(ids) => ids,
@@ -1028,6 +1034,9 @@ pub fn stop(
     runner: &mut dyn Runner,
     path: &Path,
 ) -> Result<Outcome, String> {
+    if !restore_name.is_empty() && !local_output_name(restore_name) {
+        return Err("A local restore output is required.".into());
+    }
     let current = read_state(path)?;
     let target = if !restore_name.is_empty() {
         restore_name.to_string()
