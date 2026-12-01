@@ -217,6 +217,7 @@ fn valid_state(state: &State) -> bool {
     if state.contains_key("owned") != discovery
         || state.contains_key("peers") != discovery
         || (discovery && !restore)
+        || (!discovery && restore && state["restoreName"].as_str().is_none_or(str::is_empty))
         || state.contains_key("restoreId") != restore
         || state.contains_key("groupModuleId") != group
     {
@@ -232,15 +233,21 @@ fn valid_state(state: &State) -> bool {
         "owned" => value.is_boolean(),
         "groupName" => value.as_str().is_some_and(valid_group_name),
         "selectedNames" => value.as_array().is_some_and(|names| {
+            let mut distinct = std::collections::HashSet::new();
             group == (names.len() > 1)
                 && (!names.is_empty()
                     || state
                         .get("restoreName")
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.is_empty()))
-                && names
-                    .iter()
-                    .all(|v| text(v) && v.as_str().is_some_and(|s| s.starts_with("raop_sink.")))
+                && names.iter().all(|v| {
+                    text(v)
+                        && v.as_str().is_some_and(|s| {
+                            s.starts_with("raop_sink.")
+                                && (!group || group_member_name_ok(s))
+                                && distinct.insert(s)
+                        })
+                })
         }),
         "restoreName" | "restoreId" => text(value),
         "peers" => value

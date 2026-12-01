@@ -907,6 +907,12 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     def test_unreadable_session_blocks_actions_and_preserves_ownership(self):
         complete = json.dumps(discovery_state(31, True)).encode()
+        duplicates = dict(
+            discovery_state(31, True),
+            groupModuleId=42,
+            groupName="foamy_airplay_group_1",
+            selectedNames=["raop_sink.a", "raop_sink.a"],
+        )
         for data, mode in (
             (b"{not json", 0o600),
             (complete + b" " * (1 << 20), 0o600),
@@ -916,6 +922,8 @@ class AirPlayBridgeTest(unittest.TestCase):
             (b'{"groupModuleId":9}', 0o600),
             (json.dumps(discovery_state(-1, True)).encode(), 0o600),
             (b'{"peers":[]}', 0o600),
+            (json.dumps(duplicates).encode(), 0o600),
+            (b'{"restoreId":"","restoreName":"","selectedNames":["raop_sink.a"]}', 0o600),
             (b'{"peers":[],"selectedNames":["raop_sink.a"]}', 0o600),
             (b'{"owned":true,"moduleId":31}', 0o600),
             (b'{"owned":true,"moduleId":31,"restoreId":"","restoreName":""}', 0o600),

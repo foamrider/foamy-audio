@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-audio-helper`
 
-- `bin/aarch64/foamy-audio-helper`: sha256 `254d7d942de777b3e52fa296e415b4430b35e54e13e88de2c6c776df5cd94886`
-- `bin/x86_64/foamy-audio-helper`: sha256 `a2f720463d0e10f6c5bbd6c5a0d145701ec5319c8cbb1fd3c8f2bc923910f9e6`
-- `native/native.pin`: source `9f8b87799a58dcd4297c83cf02097defbbcc72001b5be357e669ca87f907d3ec`, toolchain 1.99.1
+- `bin/aarch64/foamy-audio-helper`: sha256 `e8af36900ae6a10d6dd5bae1c06b3c76c57cb4b157a4288f55973eb2efb66f62`
+- `bin/x86_64/foamy-audio-helper`: sha256 `eb614a1447f5e10febd99db3c5d34938521b2948e3a3c10e1f9cdec2b33e8303`
+- `native/native.pin`: source `fb5d6aa9c9f53fa81d4cc49e5513327afce004938b88e5562311b10307d924c7`, toolchain 1.99.1
 
 ### Crates linked into `foamy-audio-helper`
 
@@ -47,7 +47,7 @@ First-party crates (not third-party code, listed for completeness):
 | `adler2` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries; notices from the crates.io archive, sha256 `320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa`) | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | both | [N21](#n21), [N22](#n22), [N6](#n6) |
 | `cfg-if` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries) | 1.0.4 | MIT OR Apache-2.0 | both | [N1](#n1), [N23](#n23) |
 | `gimli` (a dependency of the standard library) | 0.34.0 | MIT OR Apache-2.0 | both | [N1](#n1), [N24](#n24) |
-| `hashbrown` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries) | 0.17.1 | MIT OR Apache-2.0 | both | [N1](#n1), [N25](#n25) |
+| `hashbrown` (a dependency of the standard library) | 0.17.1 | MIT OR Apache-2.0 | both | [N1](#n1), [N25](#n25) |
 | `libc` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries) | 0.2.189 | MIT OR Apache-2.0 | both | [N5](#n5), [N7](#n7) |
 | `memchr` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries; notices from the crates.io archive, sha256 `cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98`) | 2.8.3 | Unlicense OR MIT | both | [N10](#n10), [N11](#n11), [N12](#n12) |
 | `miniz_oxide` (a dependency of the standard library; notices from the crates.io archive, sha256 `b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c`) | 0.9.1 | MIT OR Zlib OR Apache-2.0 | both | [N26](#n26), [N27](#n27), [N28](#n28), [N29](#n29) |
