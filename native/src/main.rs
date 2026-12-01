@@ -141,7 +141,9 @@
 //!
 //! State: `$FOAMY_AUDIO_AIRPLAY_STATE` (test override; empty = unset), else
 //! `${XDG_RUNTIME_DIR:-/run/user/<uid>}/foamy-audio-airplay.json`, a JSON
-//! object; unreadable, a symlink, over 1 MiB or not an object reads as `{}`.
+//! object. Only a missing record starts empty. An unreadable, unsafe, invalid
+//! or oversized record fails the action before any audio command. Writes also
+//! enforce the 1 MiB limit. A scan accepts up to 256 distinct receivers.
 //! Written atomically (`fs::write_atomic`, mode 0600), missing parents
 //! created.
 //!

@@ -47,21 +47,8 @@ ShellRoot {
     // A renamed RAOP sink can only be identified from those properties.
     service.sink = lateSink
     eq(service.airplayStopping, false, "the newly bound default has no name or properties")
-    lateSink.name = "living-room"
+    lateSink.name = "alsa_output.speakers"
     eq(service.airplayStopping, false, "a name alone does not make the default ready")
-    lateSink.properties = {
-      "device.api": "raop"
-    }
-    lateSink.ready = true
-    eq(service.airplayStopping, false, "late RAOP properties preserve the playing sink")
-    service.sink = null
-    var local = {
-      name: "alsa_output.speakers",
-      ready: true,
-      properties: {
-        "device.api": "alsa"
-      }
-    }
     eq(service.stopUnwantedDiscovery({
       name: "alsa_output.speakers",
       ready: false
@@ -79,8 +66,9 @@ ShellRoot {
       properties: {}
     }), false, "never under an AirPlay group")
     eq(service.airplayStopping, false, "nothing stopped so far")
-    eq(service.stopUnwantedDiscovery(local), true, "stops under a local output")
-    eq(service.stopUnwantedDiscovery(local), false, "one stop at a time")
+    lateSink.ready = true
+    eq(service.airplayStopping, true, "a late local output stops abandoned discovery")
+    eq(service.stopUnwantedDiscovery(lateSink), false, "one stop at a time")
     wait.waitFor(function () {
       return !shell.service.airplayDiscoveryActive && !shell.service.airplayBusy
     }, 10000, stopped, "the leftover session stopped")
@@ -93,6 +81,28 @@ ShellRoot {
       ready: true,
       properties: {}
     }), false, "nothing left to stop")
+    service.sink = null
+    service.applyAirplayStatus('{"ok":true,"active":true}')
+    lateSink.ready = false
+    lateSink.name = "living-room"
+    service.sink = lateSink
+    lateSink.properties = {
+      "device.api": "raop"
+    }
+    lateSink.ready = true
+    eq(service.airplayStopping, false, "late RAOP properties preserve the playing sink")
+    service.sink = {
+      name: "alsa_output.usb",
+      id: 17,
+      ready: true,
+      properties: {}
+    }
+    wait.waitFor(function () {
+      return !shell.service.airplayDiscoveryActive && !shell.service.airplayBusy
+    }, 10000, finished, "switching from AirPlay routes to the chosen local device")
+  }
+
+  function finished() {
     console.log("FOAMY RESULT leftover " + checks + " checks, " + failures + " failures (a wait that timed out is reported on its own line)")
     console.log("FOAMY DONE")
     Qt.quit()

@@ -232,7 +232,14 @@ Singleton {
   // PipeWire publishes a default object before its name and RAOP properties.
   // Route once the current binding has both its name and ready properties.
   onReadySinkChanged: {
-    if (!readySink || !airplayDiscoveryActive || Model.isAirplaySink(readySink) || airplayBusy)
+    if (!readySink || !airplayDiscoveryActive || airplayBusy)
+      return
+    if (awaitingStartupSink) {
+      awaitingStartupSink = false
+      stopUnwantedDiscovery(readySink)
+      return
+    }
+    if (Model.isAirplaySink(readySink))
       return
     if (wanted)
       selectLocalSink(readySink)
@@ -414,6 +421,7 @@ Singleton {
   // Scoped to popup use: demand starts it, releasing demand stops an unused
   // scan, and only a module this plugin loaded is ever unloaded.
   property bool airplayDiscoveryActive: false
+  property bool awaitingStartupSink: false
   property string airplayScanState: "idle"
   property string airplayError: ""
   property string airplayStopResultState: "idle"
@@ -450,6 +458,7 @@ Singleton {
   }
 
   function acquire() {
+    awaitingStartupSink = false
     stopAirplayAfterStart = false
     if (airplayStopProc.running)
       scanAirplayAfterStop = true
@@ -604,6 +613,7 @@ Singleton {
       return
     var payload = parseAirplayPayload(raw)
     if (payload.ok === true) {
+      awaitingStartupSink = payload.active === true && !wanted && !readySink
       airplayDiscoveryActive = payload.active === true
       if (airplayDiscoveryActive) {
         airplayPeers = payload.peers && payload.peers.slice ? payload.peers.slice() : []

@@ -214,7 +214,11 @@ def run_leftover():
     calls_log = r.out / "helper.log"
     calls = calls_log.read_text().splitlines() if calls_log.exists() else []
     failures = r.failures()
-    if calls != ["airplay status", "airplay stop --skip-restore"]:
+    if calls != [
+        "airplay status",
+        "airplay stop --skip-restore",
+        "airplay stop --restore-id 17 --restore-name alsa_output.usb",
+    ]:
         failures.append(f"FOAMY FAIL helper calls: {calls}")
     if r.host_commands():
         failures.append(f"FOAMY FAIL host commands ran without a fake: {r.host_commands()}")

@@ -25,8 +25,9 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 /// through avahi-browse (12 s at most); a command that takes longer than
 /// this is hung, and the panel must not stay busy behind it.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
-/// Largest state file read; a bigger one reads as no session.
+/// Reject oversized sessions before parsing or replacing the last usable record.
 const MAX_STATE: u64 = 1 << 20;
+const MAX_RECEIVERS: usize = 256;
 const GROUP_PREFIX: &str = "foamy_airplay_group_";
 
 type State = Map<String, Value>;
@@ -188,20 +189,92 @@ fn lock_session() -> Result<FileLock, String> {
     }
 }
 
-fn read_state(path: &Path) -> State {
-    foamy_helper::fs::read_file_limited(path, MAX_STATE)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| match value {
-            Value::Object(map) => Some(map),
-            _ => None,
+fn valid_peer(peer: &Value) -> bool {
+    let Some(peer) = peer.as_object() else {
+        return false;
+    };
+    ["name", "hostname", "vendor", "model"]
+        .iter()
+        .all(|key| peer.get(*key).is_some_and(Value::is_string))
+        && peer
+            .get("address")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+        && peer
+            .get("port")
+            .and_then(Value::as_u64)
+            .is_some_and(|p| (1..=65535).contains(&p))
+}
+
+fn valid_state(state: &State) -> bool {
+    let id = |value: &Value| value.as_u64().is_some_and(|v| u32::try_from(v).is_ok());
+    let text = |value: &Value| value.as_str().is_some_and(|s| !s.contains('\0'));
+    // A select without discovery can save routing fields alone. Ownership,
+    // when present, always needs both the identifier and its companion.
+    !state.is_empty()
+        && state.contains_key("owned") == state.contains_key("moduleId")
+        && state.contains_key("groupName") == state.contains_key("groupModuleId")
+        && state.iter().all(|(key, value)| match key.as_str() {
+            "moduleId" | "groupModuleId" => id(value),
+            "owned" => value.is_boolean(),
+            "groupName" => value.as_str().is_some_and(valid_group_name),
+            "selectedNames" => value.as_array().is_some_and(|names| {
+                names
+                    .iter()
+                    .all(|v| text(v) && v.as_str().is_some_and(|s| s.starts_with("raop_sink.")))
+            }),
+            "restoreName" | "restoreId" => text(value),
+            "peers" => value
+                .as_array()
+                .is_some_and(|peers| peers.len() <= MAX_RECEIVERS && peers.iter().all(valid_peer)),
+            _ => false,
         })
-        .unwrap_or_default()
+}
+
+fn read_state(path: &Path) -> Result<State, String> {
+    let bytes = match crate::read_owned_record(path, MAX_STATE) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(State::new()),
+        Err(error) => return Err(format!("Cannot read {}: {error}", path.display())),
+    };
+    let invalid = || format!("Invalid AirPlay session record: {}", path.display());
+    let mut state: State = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    // Older records can carry extra metadata. Only session fields may enter
+    // a helper reply; in particular, a record cannot override ok or active.
+    state.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "moduleId"
+                | "owned"
+                | "restoreId"
+                | "restoreName"
+                | "peers"
+                | "groupModuleId"
+                | "groupName"
+                | "selectedNames"
+        )
+    });
+    valid_state(&state).then_some(state).ok_or_else(invalid)
 }
 
 fn write_state(path: &Path, state: &State) -> Result<(), String> {
-    let data = serde_json::to_vec(state).map_err(|error| error.to_string())?;
-    write_record(path, &data)
+    if state.is_empty() {
+        // Rolling back a select started without a session restores absence.
+        return remove_state(path).map_err(|error| error.to_string());
+    }
+    if !valid_state(state) {
+        return Err("Invalid AirPlay session data".into());
+    }
+    // Serde writes directly into a bounded slice. Escaping peer metadata can
+    // expand the JSON beyond the browse command's byte count.
+    let mut data = vec![0; MAX_STATE as usize];
+    let mut remaining = data.as_mut_slice();
+    serde_json::to_writer(&mut remaining, state).map_err(|e| match e.io_error_kind() {
+        Some(ErrorKind::WriteZero) => "AirPlay session exceeds the size limit".into(),
+        _ => e.to_string(),
+    })?;
+    let used = MAX_STATE as usize - remaining.len();
+    write_record(path, &data[..used])
 }
 
 fn write_record(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -246,7 +319,7 @@ pub fn parse_module_ids(output: &str) -> Vec<i64> {
             if fields.len() < 2 || (fields[1] != PULSE_MODULE && fields[1] != PIPEWIRE_MODULE) {
                 return None;
             }
-            py::int(fields[0]).and_then(|id| i64::try_from(id).ok())
+            fields[0].parse::<u32>().ok().map(i64::from)
         })
         .collect()
 }
@@ -326,7 +399,7 @@ pub fn txt_fields(text: &str) -> Map<String, Value> {
 
 fn parse_record(fields: &[&str]) -> Option<(String, Map<String, Value>)> {
     let port = py::int(fields[8])?;
-    if !(1..65536).contains(&port) {
+    if !(1..65536).contains(&port) || fields[7].parse::<std::net::IpAddr>().is_err() {
         return None;
     }
     let service = decode_avahi(fields[3]);
@@ -354,9 +427,14 @@ fn parse_record(fields: &[&str]) -> Option<(String, Map<String, Value>)> {
     Some((service.to_lowercase(), receiver))
 }
 
-pub fn parse_avahi_receivers(output: &str) -> Vec<Value> {
+pub fn parse_avahi_receivers(output: &str) -> Result<Vec<Value>, String> {
     let mut receivers: Vec<(String, Map<String, Value>)> = Vec::new();
-    for line in py::splitlines(output) {
+    for line in output.lines() {
+        // One DNS response fits in 64 KiB. Bound decoded fields and TXT parsing
+        // before copying strings from a malformed browse result.
+        if line.len() > 65535 {
+            return Err("AirPlay receiver record exceeds the size limit".into());
+        }
         let fields: Vec<&str> = line.splitn(10, ';').collect();
         if fields.len() < 10 || fields[0] != "=" {
             continue;
@@ -368,6 +446,7 @@ pub fn parse_avahi_receivers(output: &str) -> Vec<Value> {
         let address = |receiver: &Map<String, Value>| {
             receiver["address"].as_str().unwrap_or("").contains(':')
         };
+        let full = receivers.len() == MAX_RECEIVERS;
         match receivers.iter_mut().find(|(known, _)| *known == key) {
             // Prefer the IPv4 record: PipeWire puts that address in the RAOP node name.
             Some((_, current)) => {
@@ -375,24 +454,27 @@ pub fn parse_avahi_receivers(output: &str) -> Vec<Value> {
                     *current = receiver;
                 }
             }
+            None if full => {
+                return Err("Too many AirPlay receivers".into());
+            }
             None => receivers.push((key, receiver)),
         }
     }
-    receivers
+    Ok(receivers
         .into_iter()
         .map(|(_, receiver)| Value::Object(receiver))
-        .collect()
+        .collect())
 }
 
 // ---- steps -----------------------------------------------------------------
 
 fn discover(runner: &mut dyn Runner) -> Result<Vec<Value>, String> {
     let result = runner.run(&["avahi-browse", "-rtp", "_raop._tcp"])?;
-    Ok(if result.code == 0 {
+    if result.code == 0 {
         parse_avahi_receivers(&result.stdout)
     } else {
-        Vec::new()
-    })
+        Ok(Vec::new())
+    }
 }
 
 fn module_ids(runner: &mut dyn Runner) -> Result<Result<Vec<i64>, String>, String> {
@@ -639,7 +721,7 @@ pub fn select(
     runner: &mut dyn Runner,
     path: &Path,
 ) -> Result<Outcome, String> {
-    let mut state = read_state(path);
+    let mut state = read_state(path)?;
     let mut unique: Vec<String> = Vec::new();
     for name in names {
         if !unique.contains(name) {
@@ -772,7 +854,7 @@ pub fn select(
         // The save fails after the file was replaced when only syncing its
         // directory fails. The file then no longer records the previous
         // group, which is still loaded: record the previous state again.
-        if read_state(path) == state
+        if read_state(path)? == state
             && let Err(rewrite) = write_state(path, &recorded)
         {
             return Err(rewrite);
@@ -813,7 +895,7 @@ pub fn start(
     path: &Path,
     module_path: &Path,
 ) -> Result<Outcome, String> {
-    let current = read_state(path);
+    let current = read_state(path)?;
     let existing = match module_ids(runner)? {
         Ok(ids) => ids,
         Err(error) => return Ok((json!({"ok": false, "error": error}), 1)),
@@ -843,7 +925,7 @@ pub fn start(
                     code,
                 ));
             }
-            match py::int(&result.stdout).and_then(|id| i64::try_from(id).ok()) {
+            match result.stdout.trim().parse::<u32>().ok().map(i64::from) {
                 Some(id) => (id, true, true),
                 None => {
                     return Ok((
@@ -915,7 +997,7 @@ pub fn stop(
     runner: &mut dyn Runner,
     path: &Path,
 ) -> Result<Outcome, String> {
-    let current = read_state(path);
+    let current = read_state(path)?;
     let target = if !restore_name.is_empty() {
         restore_name.to_string()
     } else {
@@ -959,7 +1041,7 @@ pub fn stop(
 }
 
 pub fn status(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
-    let mut current = read_state(path);
+    let mut current = read_state(path)?;
     let existing = match module_ids(runner)? {
         Ok(ids) => ids,
         Err(error) => return Ok((json!({"ok": false, "active": false, "error": error}), 1)),
@@ -1017,7 +1099,7 @@ mod tests {
             );
             // A panic in the scanner does not name the input: say it first.
             eprintln!("TXT record: {txt}");
-            let receivers = parse_avahi_receivers(&line);
+            let receivers = parse_avahi_receivers(&line).unwrap();
             assert_eq!(receivers.len(), 1, "{txt}");
             assert_eq!(receivers[0]["name"], "Stue", "{txt}");
         }
@@ -1058,7 +1140,10 @@ mod tests {
             runner.calls[1],
             ["pactl", "load-module", "module-raop-discover"]
         );
-        assert_eq!(read_state(&state)["restoreName"], "alsa_output.creative");
+        assert_eq!(
+            read_state(&state).unwrap()["restoreName"],
+            "alsa_output.creative"
+        );
     }
 
     /// The load can fail, or print something that is not an id: the reply
@@ -1175,7 +1260,7 @@ mod tests {
         assert_eq!(calls[6], ["pactl", "list", "modules", "short"]);
         assert_eq!(calls[7], set_local);
         assert_eq!(calls[calls.len() - 2..], unloaded);
-        assert_eq!(Value::Object(read_state(&path)), old);
+        assert_eq!(Value::Object(read_state(&path).unwrap()), old);
 
         // A read-only state directory prevents recording the intent. Refuse
         // before loading a module or moving any playing apps.
@@ -1193,7 +1278,7 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("Permission denied"), "{error}");
         assert_eq!(runner.calls.len(), 1);
-        assert_eq!(Value::Object(read_state(&path)), old);
+        assert_eq!(Value::Object(read_state(&path).unwrap()), old);
     }
 
     /// Answers like `Script`. At the stream listing that ends routing (the
@@ -1281,7 +1366,7 @@ mod tests {
             &["pactl", "unload-module", "77"]
         );
         assert_eq!(
-            Value::Object(read_state(&path)),
+            Value::Object(read_state(&path).unwrap()),
             old,
             "the file no longer records the previous group, which is still loaded"
         );
@@ -1298,7 +1383,7 @@ mod tests {
     impl Runner for Watch<'_> {
         fn run(&mut self, argv: &[&str]) -> Result<crate::run::Completed, String> {
             if argv == ["pactl", "list", "modules", "short"] && self.at_listing.is_none() {
-                self.at_listing = Some(read_state(self.path));
+                self.at_listing = Some(read_state(self.path).unwrap());
             }
             self.script.run(argv)
         }
@@ -1344,7 +1429,7 @@ mod tests {
                 Some(old.clone()),
                 "{target}: the previous group was not recorded during its removal"
             );
-            let saved = read_state(&path);
+            let saved = read_state(&path).unwrap();
             assert_eq!(saved.get("groupModuleId"), None, "{target}");
             assert_eq!(saved["selectedNames"], json!(names), "{target}");
         }

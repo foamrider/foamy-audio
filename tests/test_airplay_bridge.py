@@ -73,7 +73,16 @@ class AirPlayBridgeTest(unittest.TestCase):
         state = {
             "moduleId": 50,
             "owned": True,
-            "peers": [{"name": "Speaker"}],
+            "peers": [
+                {
+                    "name": "Speaker",
+                    "hostname": "room.local",
+                    "address": "192.0.2.1",
+                    "port": 7000,
+                    "model": "",
+                    "vendor": "",
+                }
+            ],
             "groupModuleId": 51,
             "groupName": "foamy_airplay_group_1",
             "selectedNames": ["raop_sink.a", "raop_sink.b"],
@@ -117,7 +126,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertNothingLeft()
 
     def test_missing_local_output_preserves_session_and_routing(self):
-        original = json.dumps({"moduleId": 50, "selectedNames": ["raop_sink.a"]})
+        original = json.dumps({"moduleId": 50, "owned": True, "selectedNames": ["raop_sink.a"]})
         self.state.write_text(original)
         self.fakes.queue("pactl", "[]")
         result = self.run_bridge("select", "--local-name", "alsa_output.missing")
@@ -518,18 +527,26 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     def test_a_switch_whose_session_cannot_be_saved_says_the_output_changed(self):
         blocked = self.fakes.root / "a-file"
-        blocked.write_text("")
         self.fakes.queue(
-            "pactl", json.dumps([{"index": 62, "name": "alsa_output.local"}]), "raop_sink.a", "", ECHO_DEFAULT, "[]"
+            "pactl",
+            json.dumps([{"index": 62, "name": "alsa_output.local"}]),
+            "raop_sink.a",
+            "",
+            ECHO_DEFAULT,
+            {"hold": "move", "stdout": "[]"},
         )
-        result = self.run_bridge(
+        process = self.spawn_bridge(
             "select",
             "--local-name",
             "alsa_output.local",
             env={"FOAMY_AUDIO_AIRPLAY_STATE": str(blocked / "state.json")},
         )
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        payload = reply(result)
+        wait_until(lambda: STREAMS in self.fakes.argvs(), "route reaches the stream list")
+        blocked.write_text("")
+        self.fakes.release("move")
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1, stdout + stderr)
+        payload = json.loads(stdout)
         self.assertEqual(
             (payload["ok"], payload["error"]), (False, "Output changed, but the AirPlay session could not be saved.")
         )
@@ -675,9 +692,9 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(self.saved()["restoreName"], "alsa_output.local")
         self.assertNothingLeft()
 
-    def spawn_bridge(self, *args):
+    def spawn_bridge(self, *args, **kwargs):
         """The bridge started in the background; ended if the test stops early."""
-        process = self.fakes.spawn("airplay", *args)
+        process = self.fakes.spawn("airplay", *args, **kwargs)
 
         def end():
             if process.returncode is None:
@@ -880,12 +897,54 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(reply(result), {"ok": False, "active": False, "error": "Connection refused"})
         self.assertEqual(self.state.read_text(), saved)
 
-    def test_corrupt_state_is_an_empty_session(self):
-        self.state.write_text("{not json")
-        self.fakes.queue("pactl", "")
-        result = self.run_bridge("status")
-        self.assertEqual(reply(result), {"ok": True, "active": False, "error": ""})
-        self.assertTrue(self.state.exists())
+    def test_unreadable_session_blocks_actions_and_preserves_ownership(self):
+        for data, mode in (
+            (b"{not json", 0o600),
+            (b'{"owned":true,"moduleId":31}' + b" " * (1 << 20), 0o600),
+            (b'{"owned":true,"moduleId":31}', 0o666),
+            (b'{"owned":"yes","moduleId":31}', 0o600),
+            (b'{"owned":true}', 0o600),
+            (b'{"groupModuleId":9}', 0o600),
+            (b'{"moduleId":-1}', 0o600),
+            (b'{"peers":[{"address":17}]}', 0o600),
+            (b'{"restoreName":{},"selectedNames":[false]}', 0o600),
+            (b'{"ok":true,"active":true}', 0o600),
+        ):
+            for args in (("stop", "--skip-restore"), ("start",), ("select",), ("status",)):
+                with self.subTest(size=len(data), mode=mode, action=args[0]):
+                    self.state.write_bytes(data)
+                    self.state.chmod(mode)
+                    result = self.run_bridge(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(reply(result)["ok"])
+                    self.assertEqual(self.state.read_bytes(), data)
+                    self.assertEqual(self.fakes.argvs(), [])
+
+    def test_oversize_discovery_preserves_the_session_for_stop(self):
+        state = {"moduleId": 31, "owned": True, "restoreName": "local"}
+        self.write_state(state)
+
+        def receiver(i, model):
+            return f'=;eth0;IPv4;Room{i};RAOP;local;a.local;192.0.2.1;7000;"am={model}"\n'
+
+        # A single bad record, too many receivers, and valid records whose
+        # combined JSON exceeds the limit must all leave a stoppable session.
+        for listing in (
+            receiver(0, "x" * (1 << 20)),
+            "".join(receiver(i, "") for i in range(257)),
+            "".join(receiver(i, "x" * 4200) for i in range(256)),
+        ):
+            with self.subTest(bytes=len(listing)):
+                self.fakes.queue("pactl", "31\tmodule-raop-discover\n")
+                self.fakes.queue("avahi-browse", listing)
+                result = self.run_bridge("start")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(reply(result)["owned"])
+                self.assertEqual(self.saved(), state)
+        self.fakes.queue("pactl", "31\tmodule-raop-discover\n", "")
+        self.assertEqual(self.run_bridge("stop", "--skip-restore").returncode, 0)
+        self.assertEqual(self.fakes.argvs()[-1], ["pactl", "unload-module", "31"])
+        self.assertFalse(self.state.exists())
 
     def test_a_missing_tool_still_answers_in_json(self):
         os.unlink(self.fakes.bin / "pactl")
@@ -943,7 +1002,16 @@ class AirPlayBridgeTest(unittest.TestCase):
                 "groupModuleId": 32,
                 "groupName": "foamy_airplay_group_3",
                 "selectedNames": ["raop_sink.a"],
-                "peers": [{"name": "old"}],
+                "peers": [
+                    {
+                        "name": "old",
+                        "hostname": "room.local",
+                        "address": "192.0.2.1",
+                        "port": 7000,
+                        "model": "",
+                        "vendor": "",
+                    }
+                ],
                 "extra": 1,
             }
         )
@@ -1082,11 +1150,14 @@ class AirPlayBridgeTest(unittest.TestCase):
         # Without a record no later stop would unload it.
         self.fakes.bind_raop(installed=True)
         blocked = self.fakes.root / "a-file"
+        self.fakes.queue("pactl", "", {"hold": "load", "stdout": "536870916\n"}, "")
+        process = self.spawn_bridge("start", env={"FOAMY_AUDIO_AIRPLAY_STATE": str(blocked / "state.json")})
+        wait_until(lambda: len(self.fakes.argvs()) == 2, "discovery module loads")
         blocked.write_text("")
-        self.fakes.queue("pactl", "", "536870916\n", "")
-        result = self.run_bridge("start", env={"FOAMY_AUDIO_AIRPLAY_STATE": str(blocked / "state.json")})
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertTrue(reply(result)["error"].startswith("AirPlay helper failed: cannot create "), result.stdout)
+        self.fakes.release("load")
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 1, stdout + stderr)
+        self.assertTrue(json.loads(stdout)["error"].startswith("AirPlay helper failed: cannot create "), stdout)
         self.assertEqual(
             self.fakes.argvs(),
             [MODULES, ["pactl", "load-module", "module-raop-discover"], ["pactl", "unload-module", "536870916"]],
