@@ -227,9 +227,9 @@ fn valid_state(state: &State) -> bool {
     {
         return false;
     }
-    // Without a completed selection, only a discovery session or the pending
-    // group's ownership pair identifies a record.
-    if !state.contains_key("selectedNames") && !discovery && (!group || restore) {
+    // A newly started discovery session can precede the first selection.
+    // Both session writers publish group identity and selected speakers together.
+    if !state.contains_key("selectedNames") && (!discovery || group) {
         return false;
     }
     state.iter().all(|(key, value)| match key.as_str() {
@@ -1284,7 +1284,7 @@ mod tests {
         // group stays recorded.
         let dir = Dir::new();
         let path = dir.0.join("s.json");
-        let old = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7"});
+        let old = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7", "selectedNames": ["raop_sink.c", "raop_sink.d"]});
         std::fs::write(&path, old.to_string()).unwrap();
         let (error, calls) = select_with(back(routed(Script::new()).fail(1, "busy\n")), &path);
         assert_eq!(error, "busy");
@@ -1350,7 +1350,7 @@ mod tests {
         let group = "<new-group>";
         let sinks =
             json!([{"index": 1, "name": "raop_sink.a"}, {"index": 2, "name": "raop_sink.b"}]);
-        let old = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7"});
+        let old = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7", "selectedNames": ["raop_sink.c", "raop_sink.d"]});
         let dir = Dir::new();
         let path = dir.0.join("s.json");
         std::fs::write(&path, old.to_string()).unwrap();
@@ -1471,7 +1471,7 @@ mod tests {
     /// print is unloaded, and never the recorded group.
     #[test]
     fn cleanup_unloads_only_recorded_inactive_groups_with_matching_ids() {
-        let state = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7"})
+        let state = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7", "selectedNames": ["raop_sink.c", "raop_sink.d"]})
             .as_object()
             .cloned()
             .unwrap();

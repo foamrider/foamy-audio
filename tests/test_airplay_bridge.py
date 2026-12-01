@@ -334,6 +334,7 @@ class AirPlayBridgeTest(unittest.TestCase):
                 **discovery_state(50, True, "alsa_output.local", "62"),
                 "groupModuleId": 40,
                 "groupName": "foamy_airplay_group_7",
+                "selectedNames": ["raop_sink.c", "raop_sink.d"],
             }
         )
         self.fakes.queue(
@@ -808,7 +809,9 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertNotIn(["pactl", "unload-module", "91"], self.fakes.argvs())
 
     def test_group_cleanup_never_unloads_reused_module_id(self):
-        self.write_state({"groupModuleId": 42, "groupName": "foamy_airplay_group_1"})
+        self.write_state(
+            {"groupModuleId": 42, "groupName": "foamy_airplay_group_1", "selectedNames": ["raop_sink.a", "raop_sink.b"]}
+        )
         # The listed module has the recorded id and a different name.
         self.fakes.queue("pactl", "42\tmodule-combine-sink\tsink_name=someone_else\n")
         result = self.run_bridge("stop", "--skip-restore")
@@ -923,6 +926,8 @@ class AirPlayBridgeTest(unittest.TestCase):
             (json.dumps(discovery_state(-1, True)).encode(), 0o600),
             (b'{"peers":[]}', 0o600),
             (json.dumps(duplicates).encode(), 0o600),
+            (b'{"groupModuleId":40,"groupName":"foamy_airplay_group_7"}', 0o600),
+            (json.dumps({k: v for k, v in duplicates.items() if k != "selectedNames"}).encode(), 0o600),
             (b'{"restoreId":"2","restoreName":"raop_sink.kitchen","selectedNames":[]}', 0o600),
             (b'{"restoreId":"2","restoreName":"foamy_airplay_group_7","selectedNames":[]}', 0o600),
             (b'{"restoreId":"","restoreName":"","selectedNames":["raop_sink.a"]}', 0o600),
