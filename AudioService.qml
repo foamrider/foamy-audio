@@ -49,7 +49,8 @@ Singleton {
     airplayScanState = "error"
   }
 
-  readonly property var sink: Pipewire.defaultAudioSink
+  property var sink: Pipewire.defaultAudioSink
+  readonly property var readySink: sink && sink.ready === true && sink.name ? sink : null
   readonly property var source: Pipewire.defaultAudioSource
   readonly property var nodes: Pipewire.nodes ? Pipewire.nodes.values : []
   readonly property var bluetoothDevices: Bluetooth.devices ? Bluetooth.devices.values : []
@@ -227,14 +228,16 @@ Singleton {
     volumeSinkProc.running = true
   }
 
-  onSinkChanged: {
-    resolveVolumeSink()
-    if (airplayDiscoveryActive && sink && !Model.isAirplaySink(sink) && !airplayStartProc.running && !airplayStopProc.running && !airplaySelectProc.running) {
-      if (wanted)
-        selectLocalSink(sink)
-      else
-        stopAirplayDiscovery(sink)
-    }
+  onSinkChanged: resolveVolumeSink()
+  // PipeWire publishes a default object before its name and RAOP properties.
+  // Route once the current binding has both its name and ready properties.
+  onReadySinkChanged: {
+    if (!readySink || !airplayDiscoveryActive || Model.isAirplaySink(readySink) || airplayBusy)
+      return
+    if (wanted)
+      selectLocalSink(readySink)
+    else
+      stopAirplayDiscovery(readySink)
   }
   onNodesChanged: volumeSinkResolveTimer.restart()
 
@@ -375,25 +378,36 @@ Singleton {
     }
   }
 
-  Process {
-    id: sinkAvailabilityProc
-    command: root.pactlDeadline.concat(["omarchy-audio-sink-availability"])
+  component AvailabilityProcess: Process {
+    required property bool sources
+    command: root.pactlDeadline.concat(["/usr/bin/bash", "-o", "pipefail", "-c", '"$@" | { /usr/bin/head -c 65536 && { /usr/bin/cmp -s -n 1 - /dev/null || exit 42; }; }', "audio-availability", "omarchy-audio-sink-availability"]).concat(sources ? ["sources"] : [])
     stdout: StdioCollector {
+      id: availabilityOutput
       waitForEnd: true
-      onStreamFinished: {
-        root.sinkAvailability = Model.parseSinkAvailability(text)
+    }
+    onExited: function (code) {
+      // A valid-looking prefix of an oversized or failed reply is not a snapshot.
+      if (code !== 0) {
+        if (code === 42)
+          console.warn("Foamy Audio: availability reply exceeded 65536 bytes", sources ? "sources" : "sinks")
+        return
+      }
+      var snapshot = Model.parseSinkAvailability(availabilityOutput.text)
+      if (sources) {
+        root.sourceAvailability = snapshot
+      } else {
+        root.sinkAvailability = snapshot
         root.sinkAvailabilityLoaded = true
       }
     }
   }
-
-  Process {
+  AvailabilityProcess {
+    id: sinkAvailabilityProc
+    sources: false
+  }
+  AvailabilityProcess {
     id: sourceAvailabilityProc
-    command: root.pactlDeadline.concat(["omarchy-audio-sink-availability", "sources"])
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.sourceAvailability = Model.parseSinkAvailability(text)
-    }
+    sources: true
   }
 
   // ---- AirPlay discovery -------------------------------------------------
@@ -452,7 +466,7 @@ Singleton {
     scanAirplayAfterStop = false
     if (airplayStartProc.running)
       stopAirplayAfterStart = true
-    else if (airplayDiscoveryActive && !airplayActive && !airplayStopProc.running && !airplaySelectProc.running)
+    else if (airplayDiscoveryActive && (!sink || readySink) && !airplayActive && !airplayStopProc.running && !airplaySelectProc.running)
       stopAirplayDiscovery(null, true)
   }
 
@@ -460,7 +474,7 @@ Singleton {
   // do not leave mDNS browsing loaded. A selected AirPlay output stays.
   function teardown() {
     stopAirplayAfterStart = airplayStartProc.running
-    if (airplayDiscoveryActive && !airplayActive && !airplayStopProc.running) {
+    if (airplayDiscoveryActive && (!sink || readySink) && !airplayActive && !airplayStopProc.running) {
       Quickshell.execDetached(airplayCommand(["stop", "--skip-restore"]))
       airplayDiscoveryActive = false
       airplayScanState = "idle"
@@ -476,7 +490,7 @@ Singleton {
   function stopUnwantedDiscovery(output) {
     if (!airplayDiscoveryActive || wanted || airplayBusy || airplayStopping || airplayHelperUnavailable)
       return false
-    if (!output || output.ready !== true || Model.isAirplaySink(output))
+    if (!output || output.ready !== true || !output.name || Model.isAirplaySink(output))
       return false
     stopAirplayDiscovery(null, true)
     return true
@@ -515,19 +529,22 @@ Singleton {
     stopAirplayAfterStart = false
     airplayError = ""
     airplayScanState = "scanning"
-    airplayStartProc.command = airplayCommand(["start", "--restore-id", restore && restore.id !== undefined ? String(restore.id) : "", "--restore-name", restore && restore.name ? String(restore.name) : ""])
-    airplayStartProc.running = true
+    airplayStartProc.begin(["start", "--restore-id", restore && restore.id !== undefined ? String(restore.id) : "", "--restore-name", restore && restore.name ? String(restore.name) : ""])
   }
 
-  function applyAirplayStart(raw) {
+  function applyAirplayStart(code, raw) {
     if (airplayHelperUnavailable)
       return
-    var payload = parseAirplayPayload(raw)
-    if (payload.ok !== true) {
+    var payload = raw ? parseAirplayPayload(raw) : ({})
+    if (code !== 0 || payload.ok !== true) {
+      // A failed scan can still own a running module. release() must be
+      // able to stop it, even when the popup closed before this answer.
       stopAirplayAfterStart = false
-      airplayDiscoveryActive = false
+      airplayDiscoveryActive = payload.active === true && payload.owned === true
       airplayScanState = "error"
       airplayError = String(payload.error || "Could not start AirPlay discovery")
+      if (!wanted && airplayDiscoveryActive && (!sink || readySink) && !airplayActive)
+        stopAirplayDiscovery(null, true)
       return
     }
     airplayDiscoveryActive = true
@@ -535,7 +552,7 @@ Singleton {
     selectedAirplayNames = payload.selectedNames || []
     if (stopAirplayAfterStart || !wanted) {
       stopAirplayAfterStart = false
-      if (!airplayActive)
+      if ((!sink || readySink) && !airplayActive)
         stopAirplayDiscovery(null, true)
       return
     }
@@ -558,15 +575,15 @@ Singleton {
       command.push("--restore-id", String(restoreNode.id), "--restore-name", String(restoreNode.name))
     if (skipRestore === true)
       command.push("--skip-restore")
-    airplayStopProc.command = airplayCommand(command)
-    airplayStopProc.running = true
+    airplayStopProc.begin(command)
   }
 
-  function applyAirplayStop(raw) {
+  function applyAirplayStop(code, raw) {
     if (airplayHelperUnavailable)
       return
-    var payload = parseAirplayPayload(raw)
-    if (payload.ok !== true) {
+    var payload = raw ? parseAirplayPayload(raw) : ({})
+    if (code !== 0 || payload.ok !== true) {
+      scanAirplayAfterStop = false
       airplayScanState = "error"
       airplayError = String(payload.error || "Could not stop AirPlay")
       return
@@ -600,16 +617,6 @@ Singleton {
       startAirplayScan()
     else
       stopUnwantedDiscovery(sink)
-  }
-
-  // The default output's properties arrive after the node: re-check a
-  // leftover session once they are bound (onSinkChanged covers a new sink).
-  Connections {
-    target: root.sink
-    ignoreUnknownSignals: true
-    function onReadyChanged() {
-      root.stopUnwantedDiscovery(root.sink)
-    }
   }
 
   function airplaySelected(node) {
@@ -654,15 +661,38 @@ Singleton {
     }
   }
 
-  Process {
-    id: airplayStartProc
-    onExited: function (code) {
+  component DiscoveryProcess: Process {
+    property bool pending: false
+    signal settled(int code, string output)
+
+    function begin(args) {
+      pending = true
+      command = ["timeout", "--kill-after=1s", "125s"].concat(root.airplayCommand(args))
+      running = true
+    }
+
+    function finish(code, output) {
+      if (!pending)
+        return
+      pending = false
       root.airplayExited(code)
+      settled(code, output)
     }
     stdout: StdioCollector {
+      id: discoveryOutput
       waitForEnd: true
-      onStreamFinished: root.applyAirplayStart(text)
     }
+    onExited: function (code, status) {
+      finish(status === 0 ? code : -1, discoveryOutput.text)
+    }
+    // A wrapper that failed to launch only changes running to false.
+    onRunningChanged: if (!running)
+      finish(-1, "")
+  }
+
+  DiscoveryProcess {
+    id: airplayStartProc
+    onSettled: (code, output) => root.applyAirplayStart(code, output)
   }
 
   Process {
@@ -695,15 +725,9 @@ Singleton {
     }
   }
 
-  Process {
+  DiscoveryProcess {
     id: airplayStopProc
-    onExited: function (code) {
-      root.airplayExited(code)
-    }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyAirplayStop(text)
-    }
+    onSettled: (code, output) => root.applyAirplayStop(code, output)
   }
 
   Process {

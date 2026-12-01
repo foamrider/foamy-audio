@@ -242,17 +242,21 @@ fn valid_scope(rule: &Value) -> Option<Scope> {
     })
 }
 
-pub fn read_rules(path: &Path) -> Vec<Scope> {
-    let Some(payload) = foamy_helper::fs::read_file_limited(path, MAX_RECORD)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
-        return Vec::new();
+fn read_rules(path: &Path) -> Result<Vec<Scope>, String> {
+    let bytes = match crate::read_owned_record(path, MAX_RECORD) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Cannot read {}: {error}", path.display())),
     };
-    match payload.get("rules") {
-        Some(Value::Array(rules)) => rules.iter().filter_map(valid_scope).collect(),
-        _ => Vec::new(),
-    }
+    let invalid = || format!("Invalid firewall rule record: {}", path.display());
+    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    payload
+        .get("rules")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|rule| valid_scope(rule).ok_or_else(invalid))
+        .collect()
 }
 
 fn lock_path(path: &Path) -> PathBuf {
@@ -665,7 +669,7 @@ pub fn apply(
         }
     }
     let _lock = lock_record(path)?;
-    let mut recorded = read_rules(path);
+    let mut recorded = read_rules(path)?;
     let mut details = Vec::new();
     // One authorization per network; nearly always a single home subnet.
     for scope in &scopes {
@@ -683,7 +687,7 @@ pub fn apply(
 
 pub fn remove(legacy: bool, ufw: &mut dyn Runner, path: &Path) -> Result<Value, String> {
     let _lock = lock_record(path)?;
-    let mut recorded = read_rules(path);
+    let mut recorded = read_rules(path)?;
     if recorded.is_empty() && !legacy {
         return Ok(
             json!({"state": "none", "message": "No Foamy Audio rules to remove.", "details": ""}),
@@ -1183,12 +1187,10 @@ mod tests {
     #[test]
     fn record_lock_refuses_symlinks_and_timeouts() {
         use std::os::unix::fs::symlink;
-        let dir = std::env::temp_dir().join(format!("foamy-audio-ufw-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let record = dir.join("foamy-audio/firewall.json");
+        let dir = crate::tests::Dir::new();
+        let record = dir.0.join("foamy-audio/firewall.json");
         ensure_parent(&record).unwrap();
-        let target = dir.join("target");
+        let target = dir.0.join("target");
         std::fs::write(&target, b"").unwrap();
         let lock = lock_path(&record);
         symlink(&target, &lock).unwrap();
@@ -1204,6 +1206,5 @@ mod tests {
         assert!(err.contains("did not finish"), "{err}");
         drop(held);
         let _ = lock_record_within(&record, Duration::from_secs(1)).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -122,6 +122,21 @@ pub mod tests {
     }
 
     impl Script {
+        // A scripted server can refer to the sink name the helper just
+        // passed to load-module without predicting its random value.
+        pub fn expand_group(&self, text: &str) -> String {
+            if !text.contains("<new-group>") {
+                return text.to_owned();
+            }
+            let name = self
+                .calls
+                .iter()
+                .rev()
+                .find_map(|args| args.get(3)?.strip_prefix("sink_name="))
+                .expect("no group has been loaded");
+            text.replace("<new-group>", name)
+        }
+
         pub fn new() -> Script {
             Script::default()
         }
@@ -157,6 +172,10 @@ pub mod tests {
             self.answers
                 .pop_front()
                 .unwrap_or_else(|| panic!("unexpected call {argv:?}"))
+                .map(|mut output| {
+                    output.stdout = self.expand_group(&output.stdout);
+                    output
+                })
         }
     }
 

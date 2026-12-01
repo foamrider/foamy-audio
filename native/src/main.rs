@@ -51,7 +51,8 @@
 //!   `pactl load-module module-raop-discover` (its stdout is the id;
 //!   `owned: true`); the state below is then saved with no peers, so a scan
 //!   that cannot run, or a helper stopped during it, leaves the module to a
-//!   later `stop`. If that save fails: `pactl unload-module <id>`, and the
+//!   later `stop`. Scan failures include `active` and `owned` so the panel
+//!   can stop the module when its popup closes. If that save fails: `pactl unload-module <id>`, and the
 //!   save's error (then `"; "` and the unload's, if it fails too). Then
 //!   `avahi-browse -rtp _raop._tcp` (a nonzero exit is no peers). The state
 //!   becomes `{moduleId, owned, restoreId, restoreName,
@@ -75,7 +76,7 @@
 //!   `{name, hostname, address, port, vendor, model}`.
 //! - `stop`: unless `--skip-restore`, route to `--restore-name` or the
 //!   remembered `restoreName` (see routing); remove our group, then the
-//!   unrecorded groups (both below); if `owned` and the module is still
+//!   pending groups (both below); if `owned` and the module is still
 //!   listed, `pactl unload-module <id>`.
 //!   Errors are joined with `"; "`; without errors the state file is
 //!   removed. Reply `{"ok", "error", "restoreName"}`, exit 0 or 1.
@@ -84,7 +85,7 @@
 //!   removed (state file deleted). Listing failed: `{"ok":false,
 //!   "active":false,"error":…}` exit 1.
 //! - `select NAME…` routes to one `raop_sink.*` speaker, or to a new
-//!   `pactl load-module module-combine-sink sink_name=foamy_airplay_group_<pid>
+//!   `pactl load-module module-combine-sink sink_name=foamy_airplay_group_<random decimal>
 //!   sinks=<a,b,…> latency_compensate=true
 //!   sink_properties=device.description="AirPlay group"` for several;
 //!   `select --local-name NAME` routes to a local sink (not `raop_sink.*`
@@ -103,18 +104,18 @@
 //!   on success save `groupModuleId`/`groupName` (or drop them) and
 //!   `selectedNames`, then remove the previous group (without a new group,
 //!   remove it first, so the state records it until it is unloaded), then
-//!   the unrecorded groups (below). Reply
+//!   the pending groups (below). Reply
 //!   `{"ok":true,"error":"","selectedNames","target"}`.
 //!   Once its id is read, a new group is not left behind: when reading the
 //!   previous output, saving the state or removing the previous group fails,
 //!   it is removed again the same way (routing back first once routing
-//!   began; this cleanup can fail too, then the group stays loaded with no
-//!   record until the next select or stop). When removing the previous
+//!   began; this cleanup can fail too, then the group stays loaded in the
+//!   ownership record until the next select or stop). When removing the previous
 //!   group fails, or a failed save still replaced the file (only syncing its
 //!   directory failed), the previous state is written back so that group
 //!   stays recorded (a failing write's error then replaces the reply's).
 //!   Without a new group, a failed save or removal leaves the new route in
-//!   place, and so does a failed removal of the unrecorded groups after any
+//!   place, and so does a failed removal of the pending groups after any
 //!   switch: `{"ok":false,"error":"Output changed, but the AirPlay session
 //!   could not be saved."` (the save) or `"Output changed, but an earlier
 //!   AirPlay group could not be removed."` (a removal), `"details":<the
@@ -127,13 +128,12 @@
 //! - Removing a group: only when `groupModuleId` is an integer and `pactl
 //!   list modules short` shows it as `module-combine-sink` with
 //!   `sink_name=<groupName>` in its arguments: `pactl unload-module <id>`.
-//! - Removing the unrecorded groups: `pactl list modules short`, then `pactl
-//!   unload-module <id>` for each `module-combine-sink` whose id is an
-//!   integer from 0 to 4294967295 and whose arguments hold a
-//!   `sink_name=foamy_airplay_group_…`, except the recorded `groupModuleId`
-//!   with `sink_name=<groupName>`. A select leaves such a group when it is
-//!   stopped between its save and the previous group's removal, when its
-//!   `load-module` times out or prints no id, or when its cleanup fails.
+//! - Before loading a combine sink, the helper records its random 128-bit
+//!   name in the session's sibling `.groups` file (and the previous group
+//!   from an older session). When it gets the module id, it records that too.
+//!   Cleanup lists current combine modules and unloads only exact recorded
+//!   names with matching ids when known. An interrupted load can therefore
+//!   be recovered even if pactl never returned its id.
 //! - Any other failure (a tool missing, a timeout, a pactl error inside a
 //!   step, malformed pactl JSON, a state write): `{"ok":false,"error":
 //!   "AirPlay helper failed: <detail>"}` exit 1. A pactl failure's detail is
@@ -182,9 +182,9 @@
 //!
 //! Record: `$FOAMY_AUDIO_FIREWALL_STATE` (test override; empty = unset), else
 //! `${XDG_STATE_HOME:-$HOME/.local/state}/foamy-audio/firewall.json`,
-//! `{"rules":[{"interface","network"}]}`; entries with an invalid interface
-//! or a network that is not a strict CIDR are ignored. Written like the
-//! AirPlay state.
+//! `{"rules":[{"interface","network"}]}`; a missing record starts empty. Read errors, invalid
+//! JSON, or an invalid interface or network abort before any UFW command.
+//! Written like the AirPlay state.
 //!
 //! # `microphone-peak`: levels only, samples stay in memory
 //!
@@ -220,6 +220,28 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: foamy-audio-helper airplay|ufw|microphone-peak …";
 
+// These files authorize cleanup of external resources. Check the descriptor
+// that supplies the bytes, so a path swap cannot bypass the ownership check.
+fn read_owned_record(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "expected a regular file owned by this user and writable only by its owner",
+        ));
+    }
+    foamy_helper::io::read_limited(file, limit)
+}
+
 fn main() -> ExitCode {
     foamy_helper::process::exit_on_panic(101);
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -236,5 +258,49 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    pub struct Dir(pub PathBuf);
+
+    impl Dir {
+        fn create(path: PathBuf) -> io::Result<Self> {
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(Self(path))
+        }
+
+        pub fn new() -> Self {
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "foamy-audio-test-{}-{}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::Relaxed)
+            ));
+            Self::create(path).unwrap()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            // A state-write test may have made the directory read-only.
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_colliding_fixture_preserves_existing_files() {
+        let dir = Dir::new();
+        let marker = dir.0.join("existing");
+        std::fs::write(&marker, "keep").unwrap();
+        assert!(Dir::create(dir.0.clone()).is_err());
+        assert!(marker.exists());
     }
 }

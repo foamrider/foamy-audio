@@ -89,7 +89,6 @@ class AirPlayBridgeTest(unittest.TestCase):
             "[]",
             "50\tmodule-raop-discover\n51\tmodule-combine-sink\tsink_name=foamy_airplay_group_1\n",
             "",
-            "50\tmodule-raop-discover\n",
         )
         result = self.run_bridge("select", "--local-name", "alsa_output.local")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -113,7 +112,6 @@ class AirPlayBridgeTest(unittest.TestCase):
                 STREAMS,
                 MODULES,
                 ["pactl", "unload-module", "51"],
-                MODULES,
             ],
         )
         self.assertNothingLeft()
@@ -146,7 +144,7 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     def test_an_output_named_like_the_help_option_is_a_value(self):
         # A rule in the user's PipeWire config can set any node.name.
-        self.fakes.queue("pactl", json.dumps([{"index": 62, "name": "-h"}]), "alsa_output.old", "", "-h", "[]", "")
+        self.fakes.queue("pactl", json.dumps([{"index": 62, "name": "-h"}]), "alsa_output.old", "", "-h", "[]")
         result = self.run_bridge("select", "--local-name", "-h")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(reply(result), {"ok": True, "error": "", "selectedNames": [], "target": "-h"})
@@ -198,7 +196,6 @@ class AirPlayBridgeTest(unittest.TestCase):
             "",
             "50\tmodule-raop-discover\n51\tmodule-combine-sink\tsink_name=foamy_airplay_group_1\n",
             "",
-            "50\tmodule-raop-discover\n",
         )
         result = self.run_bridge("select")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -214,7 +211,6 @@ class AirPlayBridgeTest(unittest.TestCase):
                 ["pactl", "move-sink-input", "9", "alsa_output.local"],
                 MODULES,
                 ["pactl", "unload-module", "51"],
-                MODULES,
             ],
         )
         self.assertEqual(
@@ -255,7 +251,6 @@ class AirPlayBridgeTest(unittest.TestCase):
             "previous",
             "raop_sink.speaker",
             "[]",
-            "",
         )
         result = self.run_bridge("select", "raop_sink.speaker")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -283,11 +278,10 @@ class AirPlayBridgeTest(unittest.TestCase):
             "raop_sink.speaker",
             json.dumps(streams),
             "",
-            "",
         )
         result = self.run_bridge("select", "raop_sink.speaker")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.fakes.argvs()[5:], [["pactl", "move-sink-input", "3", "raop_sink.speaker"], MODULES])
+        self.assertEqual(self.fakes.argvs()[5:], [["pactl", "move-sink-input", "3", "raop_sink.speaker"]])
         self.assertNothingLeft()
 
     def test_a_failed_stream_move_rolls_back_to_the_previous_output(self):
@@ -547,7 +541,8 @@ class AirPlayBridgeTest(unittest.TestCase):
         )
         self.assertNothingLeft()
 
-    def test_a_switch_whose_unrecorded_groups_cannot_be_removed_says_the_output_changed(self):
+    def test_a_switch_whose_pending_groups_cannot_be_removed_says_the_output_changed(self):
+        Path(str(self.state) + ".groups").write_text(json.dumps({"foamy_airplay_group_9": 88}))
         self.fakes.queue(
             "pactl",
             json.dumps([{"index": 70, "name": "raop_sink.a"}]),
@@ -575,7 +570,8 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(self.fakes.argvs()[-2:], [MODULES, ["pactl", "unload-module", "88"]])
         self.assertNothingLeft()
 
-    def test_a_group_switch_whose_unrecorded_groups_cannot_be_removed_names_its_speakers(self):
+    def test_a_group_switch_whose_pending_groups_cannot_be_removed_names_its_speakers(self):
+        Path(str(self.state) + ".groups").write_text(json.dumps({"foamy_airplay_group_9": 77}))
         # The new group plays and is recorded: the panel takes its speakers
         # from this reply, or its next tick builds on the speakers before.
         sinks = [{"index": 70, "name": "raop_sink.a"}, {"index": 71, "name": "raop_sink.b"}]
@@ -611,9 +607,9 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(self.fakes.argvs()[-2:], [MODULES, ["pactl", "unload-module", "77"]])
         self.assertNothingLeft()
 
-    # ---- groups no state records -------------------------------------------
-    # A select can leave a combine sink loaded that no state names: the next
-    # select or stop unloads it.
+    # ---- interrupted group changes -----------------------------------------
+    # A select can leave its combine sink outside the current routing state.
+    # A subsequent select or stop uses the ownership record to find it.
 
     def loaded_group(self):
         """The sink_name argument of the group the last load-module asked for."""
@@ -626,14 +622,14 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(
             self.fakes.argvs()[-2:],
             [MODULES, ["pactl", "unload-module", str(module_id)]],
-            "the next stop did not unload the group no state records",
+            "the next stop did not unload the interrupted selection's group",
         )
         self.assertFalse(self.state.exists())
         self.assertNothingLeft()
 
     def test_the_group_a_stopped_select_replaced_goes_at_the_next_select(self):
         # The shell quits or reloads after the select saved its new group and
-        # before it unloaded the previous one, which no state names then.
+        # before it unloaded the previous one.
         sinks = [
             {"index": 70, "name": "raop_sink.a"},
             {"index": 71, "name": "raop_sink.b"},
@@ -710,6 +706,7 @@ class AirPlayBridgeTest(unittest.TestCase):
             "[]",
             {"group_listing": 88},
         )
+        Path(str(self.state) + ".groups").write_text(json.dumps({"foamy_airplay_group_123": 77}))
         stop = self.spawn_bridge("stop", "--skip-restore")
         wait_until(lambda: MODULES in self.fakes.argvs(), "the stop lists the modules")
         select = self.spawn_bridge("select", "raop_sink.a", "raop_sink.b")
@@ -776,21 +773,28 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     # ---- stop and status ---------------------------------------------------
 
+    def test_stop_leaves_a_manually_configured_group_with_the_plugin_prefix(self):
+        Path(str(self.state) + ".groups").write_text(json.dumps({"foamy_airplay_group_314158": 91}))
+        self.fakes.queue("pactl", "91\tmodule-combine-sink\tsink_name=foamy_airplay_group_314159 sinks=raop_sink.a\n")
+        result = self.run_bridge("stop", "--skip-restore")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(["pactl", "unload-module", "91"], self.fakes.argvs())
+
     def test_group_cleanup_never_unloads_reused_module_id(self):
         self.write_state({"groupModuleId": 42, "groupName": "foamy_airplay_group_1"})
-        # The recorded group, then any group no state records: neither is this one.
-        self.fakes.queue("pactl", *["42\tmodule-combine-sink\tsink_name=someone_else\n"] * 2)
+        # The listed module has the recorded id and a different name.
+        self.fakes.queue("pactl", "42\tmodule-combine-sink\tsink_name=someone_else\n")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": ""})
-        self.assertEqual(self.fakes.argvs(), [MODULES, MODULES])
+        self.assertEqual(self.fakes.argvs(), [MODULES])
         self.assertFalse(self.state.exists())
 
     def test_stop_restores_audio_before_unloading_owned_module(self):
         self.write_state(
             {"moduleId": 536870916, "owned": True, "restoreId": "62", "restoreName": "alsa_output.creative"}
         )
-        self.fakes.queue("pactl", "", "alsa_output.creative", "[]", *["536870916\tmodule-raop-discover\n"] * 2, "")
+        self.fakes.queue("pactl", "", "alsa_output.creative", "[]", "536870916\tmodule-raop-discover\n", "")
         result = self.run_bridge("stop")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": "alsa_output.creative"})
@@ -800,7 +804,6 @@ class AirPlayBridgeTest(unittest.TestCase):
                 ["pactl", "set-default-sink", "alsa_output.creative"],
                 GET_DEFAULT,
                 STREAMS,
-                MODULES,
                 MODULES,
                 ["pactl", "unload-module", "536870916"],
             ],
@@ -814,7 +817,6 @@ class AirPlayBridgeTest(unittest.TestCase):
             "",
             "alsa_output.new",
             "[]",
-            "30\tmodule-raop-discover\n",
             "30\tmodule-raop-discover\n",
             {"stderr": "Failure: Access denied\n", "code": 1},
         )
@@ -832,18 +834,17 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.fakes.queue("pactl", "27\tmodule-raop-discover\n")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # Only the listing that looks for groups no state records.
-        self.assertEqual(self.fakes.argvs(), [MODULES])
+        self.assertEqual(self.fakes.argvs(), [])
         self.assertFalse(self.state.exists())
 
     def test_stop_leaves_a_discovery_module_whose_id_was_reused(self):
         # After a server restart the remembered id can name another module.
         self.write_state({"moduleId": 30, "owned": True})
-        self.fakes.queue("pactl", *["30\tmodule-null-sink\n"] * 2)
+        self.fakes.queue("pactl", "30\tmodule-null-sink\n")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": ""})
-        self.assertEqual(self.fakes.argvs(), [MODULES, MODULES])
+        self.assertEqual(self.fakes.argvs(), [MODULES])
         self.assertFalse(self.state.exists())
 
     def test_module_listing_accepts_pulse_and_native_raop_names(self):
@@ -1063,12 +1064,14 @@ class AirPlayBridgeTest(unittest.TestCase):
         result = self.run_bridge("start", "--restore-id", "62", "--restore-name", "alsa_output.creative")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("avahi-browse", reply(result)["error"])
-        self.fakes.queue("pactl", *["536870916\tmodule-raop-discover\n"] * 2, "")
+        self.assertIs(reply(result)["active"], True)
+        self.assertIs(reply(result)["owned"], True)
+        self.fakes.queue("pactl", "536870916\tmodule-raop-discover\n", "")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
             self.fakes.argvs()[2:],
-            [MODULES, MODULES, ["pactl", "unload-module", "536870916"]],
+            [MODULES, ["pactl", "unload-module", "536870916"]],
             "the next stop did not unload the discovery module the failed start loaded",
         )
         self.assertFalse(self.state.exists())

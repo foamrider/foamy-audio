@@ -256,19 +256,30 @@ class UfwTest(unittest.TestCase):
         self.assertEqual(reply(result), {"state": "nopeers", "message": "No AirPlay speakers found.", "details": ""})
         self.assertEqual(self.fakes.calls(), [])
 
+    def test_damaged_record_blocks_apply_and_remove_before_authorization(self):
+        self.record.parent.mkdir(parents=True)
+        for data in (b"{", b"{}", b'{"rules":{}}', json.dumps({"rules": [LAN, {}]}).encode(), b" " * (1 << 20) + b"0"):
+            self.record.write_bytes(data)
+            for args in (("open", "--peer", "192.0.2.39"), ("remove", "--legacy")):
+                with self.subTest(size=len(data), args=args):
+                    result = self.ufw(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(reply(result)["state"], "error")
+                    self.assertEqual(self.pkexec_calls(), [])
+                    self.assertEqual(self.record.read_bytes(), data)
+
+    def test_rule_record_that_others_can_change_cannot_authorize_removal(self):
+        self.record.parent.mkdir(parents=True)
+        self.record.write_text(json.dumps({"rules": [LAN]}))
+        self.record.chmod(0o666)
+        result = self.ufw("remove")
+        self.assertEqual(reply(result)["state"], "error")
+        self.assertEqual(self.pkexec_calls(), [])
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": [LAN]})
+
     def test_remove_deletes_recorded_and_legacy_rules(self):
         self.record.parent.mkdir(parents=True)
-        self.record.write_text(
-            json.dumps(
-                {
-                    "rules": [
-                        LAN,
-                        {"interface": "bad iface", "network": "x"},
-                        {"interface": "eth0", "network": "192.0.2.5/24"},
-                    ]
-                }
-            )
-        )
+        self.record.write_text(json.dumps({"rules": [LAN]}))
         self.fakes.queue("pkexec", "Rule deleted\n", "Rule deleted\nRule deleted (v6)\n")
         result = self.ufw("remove", "--legacy")
         self.assertEqual(result.returncode, 0, result.stderr)

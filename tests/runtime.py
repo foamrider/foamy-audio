@@ -49,9 +49,7 @@ FAKE_ERROR = "fake audio tool: no server in tests"
 # Each fake also notes its parent process (parents.log): the host scripts
 # behind pactl must run under `timeout`, so a wedged pipewire-pulse cannot
 # hold them forever.
-NOTE_PARENT = (
-    'read -r parent < "/proc/$PPID/comm"; printf \'%s %s\\n\' "${0##*/}" "$parent" >> "$FOAMY_OUT/parents.log"'
-)
+NOTE_PARENT = 'read -r _ _ _ _ pgid _ < "/proc/$$/stat"; read -r parent < "/proc/$pgid/comm"; printf \'%s %s\\n\' "${0##*/}" "$parent" >> "$FOAMY_OUT/parents.log"'
 FAKE = f"""#!/bin/sh
 printf '%s\\n' "${{0##*/}} $*" >> "$FOAMY_OUT/calls.log"
 {NOTE_PARENT}
@@ -401,10 +399,62 @@ def run_helper(mode):
     return ok
 
 
+def run_discovery_failure(mode):
+    helper = """#!/bin/sh
+if [ "$FOAMY_MODE" = timeout ] && [ "$2" != status ]; then exec /usr/bin/sleep 30; fi
+case "$2" in
+  status) echo '{"ok":true,"active":false}' ;;
+  start)
+    if [ -e "$FOAMY_OUT/started" ]; then
+      echo '{"ok":false,"active":true,"owned":true,"error":"scan failed"}'
+    else
+      : > "$FOAMY_OUT/started"
+      echo '{"ok":true}'
+    fi
+    exit 1 ;;
+  stop)
+    echo '{"ok":true}'
+    if [ ! -e "$FOAMY_OUT/stopped" ]; then : > "$FOAMY_OUT/stopped"; exit 1; fi ;;
+esac
+"""
+    # A valid unavailable sink followed by excess data must never be
+    # published as a complete availability snapshot.
+    fakes = {name: FAKE for name in FAKES}
+    fakes["omarchy-audio-sink-availability"] = "#!/bin/sh\nprintf 'speaker\\t0\\n%131072s' ''\n"
+    if mode == "timeout":
+        # Shorten only the discovery deadline; use the real timeout process.
+        fakes["timeout"] = (
+            '#!/bin/sh\nif [ "$2" = 125s ]; then shift 2; exec /usr/bin/timeout -k 1s 0.1s "$@"; fi\nexec /usr/bin/timeout "$@"\n'
+        )
+    r = harness.Run("4.5", (PLUGIN / "tests/qml/DiscoveryFailure.qml").read_text(), fakebin=fakes, plugin=None)
+    plugin = hostenv.fake_helper_plugin(PLUGIN, r.base / "plugin-copy", "foamy-audio-helper", helper)
+    (r.root / "plugin").symlink_to(plugin, target_is_directory=True)
+    r.env["FOAMY_MODE"] = mode
+    if mode == "missing":
+        stub = r.base / "without-timeout"
+        stub.mkdir()
+        for name in ("bash", "qs"):
+            (stub / name).symlink_to(shutil.which(name))
+        r.env["PATH"] = f"{stub}:{r.base / 'host-bin'}"
+    r.run(20)
+    errors = r.failures() + r.host_commands()
+    if mode == "nonzero" and r.log.count("availability reply exceeded 65536 bytes") < 2:
+        errors.append("sink or source availability overflow went unreported")
+    ok = r.ok and not errors
+    if not ok:
+        print(r.log, errors)
+    print(f"{'PASS' if ok else 'FAIL'} runtime discovery {mode}")
+    r.cleanup()
+    return ok
+
+
 if __name__ == "__main__":
     cases = [("4.5", "en"), ("4.5", "no"), ("4.5", "ar")]
     results = [run(host, lang) for host, lang in cases] + [
         run_leftover(),
+        run_discovery_failure("nonzero"),
+        run_discovery_failure("missing"),
+        run_discovery_failure("timeout"),
         run_muted_mic(DIM_RED),
         run_muted_mic(BRIGHT_ACCENT),
         run_helper("helper"),

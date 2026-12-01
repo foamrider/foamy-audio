@@ -1,8 +1,9 @@
 //! `airplay`: lifecycle-safe PipeWire AirPlay (RAOP) discovery and routing
 //! (was `airplay_bridge.py`; the contract is in `main.rs`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -37,6 +38,8 @@ const USAGE: &str = "usage: foamy-audio-helper airplay {start,stop,status,select
 const REPLY: &str = "REPLY";
 
 pub fn main(args: Vec<OsString>) -> ExitCode {
+    // End owned children before the panel's 125 s wrapper expires.
+    foamy_helper::process::set_run_budget(Duration::from_secs(120));
     let request = parse(args);
     if request.as_ref().is_ok_and(|(_, args)| args.help) {
         println!("{USAGE}");
@@ -197,6 +200,11 @@ fn read_state(path: &Path) -> State {
 }
 
 fn write_state(path: &Path, state: &State) -> Result<(), String> {
+    let data = serde_json::to_vec(state).map_err(|error| error.to_string())?;
+    write_record(path, &data)
+}
+
+fn write_record(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -204,8 +212,7 @@ fn write_state(path: &Path, state: &State) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    let data = serde_json::to_vec(state).map_err(|error| error.to_string())?;
-    foamy_helper::fs::write_atomic(path, &data, 0o600).map_err(|error| error.to_string())
+    foamy_helper::fs::write_atomic(path, data, 0o600).map_err(|error| error.to_string())
 }
 
 fn remove_state(path: &Path) -> std::io::Result<()> {
@@ -445,14 +452,20 @@ fn route(name: &str, runner: &mut dyn Runner) -> Result<(), String> {
 }
 
 fn remove_group(state: &State, runner: &mut dyn Runner) -> Result<(), String> {
-    let Some(module_id) = py::integer(state.get("groupModuleId")) else {
+    let Some(module_id) =
+        py::integer(state.get("groupModuleId")).and_then(|id| u32::try_from(id).ok())
+    else {
+        return Ok(());
+    };
+    let Some(name) = state
+        .get("groupName")
+        .and_then(Value::as_str)
+        .filter(|name| valid_group_name(name))
+    else {
         return Ok(());
     };
     let id = module_id.to_string();
-    let sink = format!(
-        "sink_name={}",
-        py::str_of(state.get("groupName").unwrap_or(&Value::Null))
-    );
+    let sink = format!("sink_name={name}");
     let modules = checked(runner, &["pactl", "list", "modules", "short"])?;
     // IDs can be reused after a server restart; verify our unique sink name too.
     for line in py::splitlines(&modules) {
@@ -468,37 +481,94 @@ fn remove_group(state: &State, runner: &mut dyn Runner) -> Result<(), String> {
     Ok(())
 }
 
-/// Unloads every AirPlay group that `state` does not record. A select
-/// leaves such a group when it is stopped between its save and the previous
-/// group's removal, when its load-module times out or prints no id, or when
-/// its own cleanup fails. Only this plugin names a sink with `GROUP_PREFIX`,
-/// and one command runs at a time (`lock_session`), so none of these is the
-/// new group of a select that is still running.
-fn remove_unrecorded_groups(state: &State, runner: &mut dyn Runner) -> Result<(), String> {
-    let recorded_id = py::integer(state.get("groupModuleId"));
-    let recorded_sink = format!(
-        "sink_name={}",
-        py::str_of(state.get("groupName").unwrap_or(&Value::Null))
-    );
-    let ours = format!("sink_name={GROUP_PREFIX}");
+// The routing state can be rolled back or replaced before cleanup. Keep a
+// separate list of owned groups across those writes, under the same lock.
+type Groups = BTreeMap<String, Option<u32>>;
+
+fn new_group_name() -> Result<String, String> {
+    let mut nonce = [0; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut nonce))
+        .map_err(|error| error.to_string())?;
+    Ok(format!("{GROUP_PREFIX}{}", u128::from_ne_bytes(nonce)))
+}
+
+fn valid_group_name(name: &str) -> bool {
+    name.strip_prefix(GROUP_PREFIX).is_some_and(|tail| {
+        !tail.is_empty() && tail.len() <= 39 && tail.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn remember_group(state: &State, groups: &mut Groups) {
+    if let (Some(name), Some(id)) = (
+        state
+            .get("groupName")
+            .and_then(Value::as_str)
+            .filter(|name| valid_group_name(name)),
+        py::integer(state.get("groupModuleId")).and_then(|id| u32::try_from(id).ok()),
+    ) {
+        groups.insert(name.to_string(), Some(id));
+    }
+}
+
+fn read_groups(path: &Path) -> Result<Groups, String> {
+    let journal = path.with_added_extension("groups");
+    let bytes = match crate::read_owned_record(&journal, MAX_STATE) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Groups::new()),
+        Err(error) => return Err(format!("Cannot read {}: {error}", journal.display())),
+    };
+    let groups: Groups = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if groups.keys().any(|name| !valid_group_name(name)) {
+        return Err("Invalid AirPlay group ownership record".into());
+    }
+    Ok(groups)
+}
+
+fn write_groups(path: &Path, groups: &Groups) -> Result<(), String> {
+    let journal = path.with_added_extension("groups");
+    let bytes = serde_json::to_vec(groups).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_STATE {
+        return Err("Too many outstanding AirPlay groups; stop discovery and retry".into());
+    }
+    write_record(&journal, &bytes)
+}
+
+/// A missing load reply leaves a recorded random name but no id. Once pactl
+/// supplies an id, both it and the exact sink name must still match.
+fn clean_groups(state: &State, path: &Path, runner: &mut dyn Runner) -> Result<(), String> {
+    let groups = read_groups(path)?;
+    if groups.is_empty() {
+        return Ok(());
+    }
     let modules = checked(runner, &["pactl", "list", "modules", "short"])?;
-    for line in py::splitlines(&modules) {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 || fields[1] != "module-combine-sink" {
-            continue;
-        }
-        // The id goes into pactl's argv: only a module index it can print.
-        let Some(id) = py::int(fields[0]).and_then(|id| u32::try_from(id).ok()) else {
+    for line in modules.lines() {
+        let mut fields = line.split('\t');
+        let Some(id) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
             continue;
         };
-        let arguments: Vec<&str> = py::split_whitespace(fields[2]).collect();
-        let recorded =
-            recorded_id == Some(i64::from(id)) && arguments.contains(&recorded_sink.as_str());
-        if !recorded && arguments.iter().any(|argument| argument.starts_with(&ours)) {
-            checked(runner, &["pactl", "unload-module", &id.to_string()])?;
+        if fields.next() != Some("module-combine-sink") {
+            continue;
         }
+        let Some(name) = fields.next().and_then(|args| {
+            args.split_ascii_whitespace()
+                .find_map(|arg| arg.strip_prefix("sink_name="))
+        }) else {
+            continue;
+        };
+        let Some(known_id) = groups.get(name) else {
+            continue;
+        };
+        if known_id.is_some_and(|expected| expected != id)
+            || (state.get("groupName").and_then(Value::as_str) == Some(name)
+                && py::integer(state.get("groupModuleId")) == Some(i64::from(id)))
+        {
+            continue;
+        }
+        checked(runner, &["pactl", "unload-module", &id.to_string()])?;
     }
-    Ok(())
+    // The current group, if any, is already in the committed session state.
+    remove_state(&path.with_added_extension("groups")).map_err(|error| error.to_string())
 }
 
 fn sink_name(sink: &Value) -> Result<&str, String> {
@@ -615,7 +685,13 @@ pub fn select(
     }
     let mut group = State::new();
     if names.len() > 1 {
-        let group_name = format!("{GROUP_PREFIX}{}", std::process::id());
+        let group_name = new_group_name()?;
+        let mut groups = read_groups(path)?;
+        // Save the request before pactl can create a group. Legacy sessions
+        // record only their current group, which also needs to survive a swap.
+        remember_group(&state, &mut groups);
+        groups.insert(group_name.clone(), None);
+        write_groups(path, &groups)?;
         let sink_name = format!("sink_name={group_name}");
         let sinks = format!("sinks={}", names.join(","));
         let id = checked(
@@ -631,10 +707,14 @@ pub fn select(
             ],
         )?;
         let module_id = py::int(&id)
-            .and_then(|id| i64::try_from(id).ok())
+            .and_then(|id| u32::try_from(id).ok())
             .ok_or_else(|| format!("invalid literal for int() with base 10: '{id}'"))?;
         group.insert("groupModuleId".into(), module_id.into());
         group.insert("groupName".into(), group_name.clone().into());
+        groups.insert(group_name.clone(), Some(module_id));
+        if let Err(error) = write_groups(path, &groups) {
+            return Err(roll_back(error, None, &group, runner));
+        }
         target = group_name;
     }
     let previous = match checked(runner, &["pactl", "get-default-sink"]) {
@@ -712,7 +792,7 @@ pub fn select(
     }
     // Last: the state records this select's group by now, and the output is
     // none of the groups that earlier selects left behind.
-    if let Err(error) = remove_unrecorded_groups(&state, runner) {
+    if let Err(error) = clean_groups(&state, path, runner) {
         return failed_after_routing(
             "Output changed, but an earlier AirPlay group could not be removed.",
             error,
@@ -812,8 +892,16 @@ pub fn start(
             },
         );
     }
-    payload.insert("peers".into(), Value::Array(discover(runner)?));
-    write_state(path, &payload)?;
+    let scan = discover(runner).and_then(|peers| {
+        payload.insert("peers".into(), Value::Array(peers));
+        write_state(path, &payload)
+    });
+    if let Err(error) = scan {
+        let mut reply = failed(&error);
+        reply["active"] = true.into();
+        reply["owned"] = owned.into();
+        return Ok((reply, 1));
+    }
     let mut reply = State::new();
     reply.insert("ok".into(), true.into());
     reply.insert("error".into(), "".into());
@@ -840,7 +928,7 @@ pub fn stop(
         route(&target, runner)?;
     }
     remove_group(&current, runner)?;
-    remove_unrecorded_groups(&current, runner)?;
+    clean_groups(&current, path, runner)?;
     let module_id = py::integer(current.get("moduleId"));
     if current.get("owned") == Some(&Value::Bool(true))
         && let Some(module_id) = module_id
@@ -878,6 +966,14 @@ pub fn status(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
     };
     let active = py::integer(current.get("moduleId")).is_some_and(|id| existing.contains(&id));
     if !current.is_empty() && !active {
+        // Losing discovery does not prove the recorded combine sink disappeared.
+        if current.contains_key("groupName") {
+            let mut groups = read_groups(path)?;
+            remember_group(&current, &mut groups);
+            if !groups.is_empty() {
+                write_groups(path, &groups)?;
+            }
+        }
         remove_state(path).map_err(|error| error.to_string())?;
         current = State::new();
     }
@@ -893,31 +989,8 @@ pub fn status(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
 mod tests {
     use super::*;
     use crate::run::tests::Script;
+    use crate::tests::Dir;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn new() -> Dir {
-            static COUNT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "foamy-audio-airplay-{}-{}",
-                std::process::id(),
-                COUNT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Dir(dir)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            // A test may make the directory read-only so that writes fail.
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn avahi_escapes() {
@@ -1045,7 +1118,7 @@ mod tests {
     /// select returns, nothing else knows its id.
     #[test]
     fn every_failure_after_the_group_loads_removes_the_group() {
-        let group = format!("{GROUP_PREFIX}{}", std::process::id());
+        let group = "<new-group>";
         let sinks =
             json!([{"index": 1, "name": "raop_sink.a"}, {"index": 2, "name": "raop_sink.b"}]);
         // Loads the group, answers `after` in order, then lists the group for
@@ -1068,7 +1141,7 @@ mod tests {
             assert!(runner.answers.is_empty(), "unused answers");
             (error, runner.calls)
         };
-        let routed = |after: Script| after.ok("local").ok("").ok(&group).ok("[]");
+        let routed = |after: Script| after.ok("local").ok("").ok(group).ok("[]");
         let back = |after: Script| after.ok("").ok("local").ok("[]");
         let set_local = ["pactl", "set-default-sink", "local"];
         let unloaded = [
@@ -1104,28 +1177,22 @@ mod tests {
         assert_eq!(calls[calls.len() - 2..], unloaded);
         assert_eq!(Value::Object(read_state(&path)), old);
 
-        // The state can't be written (its parent is a file).
-        let dir = Dir::new();
-        std::fs::write(dir.0.join("file"), b"").unwrap();
-        let path = dir.0.join("file").join("s.json");
-        let (_, calls) = select_with(back(routed(Script::new())), &path);
-        assert_eq!(calls[6], set_local);
-        assert_eq!(calls[calls.len() - 2..], unloaded);
-
-        // The state can't be saved after the new group took over from a
-        // recorded group that was the default: that group is still loaded, so
-        // apps go back to it and it stays recorded.
+        // A read-only state directory prevents recording the intent. Refuse
+        // before loading a module or moving any playing apps.
         let dir = Dir::new();
         let path = dir.0.join("s.json");
         std::fs::write(&path, old.to_string()).unwrap();
         std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let previous = "foamy_airplay_group_7";
-        let script = Script::new().ok(previous).ok("").ok(&group).ok("[]");
-        let (error, calls) = select_with(script.ok("").ok(previous).ok("[]"), &path);
+        let mut runner = Script::new().ok(&sinks.to_string());
+        let error = select(
+            &["raop_sink.a".into(), "raop_sink.b".into()],
+            "",
+            &mut runner,
+            &path,
+        )
+        .unwrap_err();
         assert!(error.contains("Permission denied"), "{error}");
-        assert_eq!(calls.len(), 11);
-        assert_eq!(calls[6], ["pactl", "set-default-sink", previous]);
-        assert_eq!(calls[calls.len() - 2..], unloaded);
+        assert_eq!(runner.calls.len(), 1);
         assert_eq!(Value::Object(read_state(&path)), old);
     }
 
@@ -1149,7 +1216,7 @@ mod tests {
             if argv == ["pactl", "-f", "json", "list", "sink-inputs"]
                 && let Some(replaced) = self.replaced.take()
             {
-                std::fs::write(self.path, replaced.to_string()).unwrap();
+                std::fs::write(self.path, self.script.expand_group(&replaced.to_string())).unwrap();
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
                 self.reopen = true;
             }
@@ -1164,7 +1231,7 @@ mod tests {
     /// same state another way.
     #[test]
     fn a_save_that_replaced_the_file_and_failed_keeps_the_previous_group_recorded() {
-        let group = format!("{GROUP_PREFIX}{}", std::process::id());
+        let group = "<new-group>";
         let sinks =
             json!([{"index": 1, "name": "raop_sink.a"}, {"index": 2, "name": "raop_sink.b"}]);
         let old = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7"});
@@ -1177,7 +1244,7 @@ mod tests {
             .ok("77\n")
             .ok(previous)
             .ok("")
-            .ok(&group)
+            .ok(group)
             .ok("[]")
             .ok("")
             .ok(previous)
@@ -1262,7 +1329,6 @@ mod tests {
                 .ok(target)
                 .ok("[]")
                 .ok("40\tmodule-combine-sink\tsink_name=foamy_airplay_group_7 sinks=raop_sink.a\n")
-                .ok("")
                 .ok("");
             let mut runner = Watch {
                 script,
@@ -1288,7 +1354,7 @@ mod tests {
     /// argv: only a combine sink of ours with a module index pactl can
     /// print is unloaded, and never the recorded group.
     #[test]
-    fn only_unrecorded_groups_with_a_module_index_are_unloaded() {
+    fn cleanup_unloads_only_recorded_inactive_groups_with_matching_ids() {
         let state = json!({"groupModuleId": 40, "groupName": "foamy_airplay_group_7"})
             .as_object()
             .cloned()
@@ -1306,7 +1372,18 @@ mod tests {
         ]
         .join("\n");
         let mut runner = Script::new().ok(&listing).ok("").ok("");
-        remove_unrecorded_groups(&state, &mut runner).unwrap();
+        let dir = Dir::new();
+        let path = dir.0.join("state");
+        write_groups(
+            &path,
+            &Groups::from([
+                ("foamy_airplay_group_7".into(), Some(40)),
+                ("foamy_airplay_group_9".into(), Some(41)),
+                ("foamy_airplay_group_8".into(), Some(u32::MAX)),
+            ]),
+        )
+        .unwrap();
+        clean_groups(&state, &path, &mut runner).unwrap();
         assert_eq!(
             runner.calls[1..],
             [

@@ -24,6 +24,13 @@ ShellRoot {
     check(actual === expected, label + ": got " + JSON.stringify(actual) + ", expected " + JSON.stringify(expected))
   }
 
+  QtObject {
+    id: lateSink
+    property string name: ""
+    property bool ready: false
+    property var properties: ({})
+  }
+
   FoamyWait {
     id: wait
   }
@@ -36,6 +43,18 @@ ShellRoot {
     eq(service.wanted, false, "no popup wants discovery")
     eq(service.sink, null, "no default output offscreen")
     eq(service.airplayStopping, false, "no stop while the default output is unknown")
+    // PipeWire binds the default first, then supplies its name/properties.
+    // A renamed RAOP sink can only be identified from those properties.
+    service.sink = lateSink
+    eq(service.airplayStopping, false, "the newly bound default has no name or properties")
+    lateSink.name = "living-room"
+    eq(service.airplayStopping, false, "a name alone does not make the default ready")
+    lateSink.properties = {
+      "device.api": "raop"
+    }
+    lateSink.ready = true
+    eq(service.airplayStopping, false, "late RAOP properties preserve the playing sink")
+    service.sink = null
     var local = {
       name: "alsa_output.speakers",
       ready: true,
