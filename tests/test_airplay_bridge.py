@@ -923,6 +923,8 @@ class AirPlayBridgeTest(unittest.TestCase):
             (json.dumps(discovery_state(-1, True)).encode(), 0o600),
             (b'{"peers":[]}', 0o600),
             (json.dumps(duplicates).encode(), 0o600),
+            (b'{"restoreId":"2","restoreName":"raop_sink.kitchen","selectedNames":[]}', 0o600),
+            (b'{"restoreId":"2","restoreName":"foamy_airplay_group_7","selectedNames":[]}', 0o600),
             (b'{"restoreId":"","restoreName":"","selectedNames":["raop_sink.a"]}', 0o600),
             (b'{"peers":[],"selectedNames":["raop_sink.a"]}', 0o600),
             (b'{"owned":true,"moduleId":31}', 0o600),

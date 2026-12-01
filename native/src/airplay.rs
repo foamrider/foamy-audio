@@ -206,6 +206,10 @@ fn valid_peer(peer: &Value) -> bool {
             .is_some_and(|p| (1..=65535).contains(&p))
 }
 
+fn local_output_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with("raop_sink.") && !name.starts_with(GROUP_PREFIX)
+}
+
 fn valid_state(state: &State) -> bool {
     let id = |value: &Value| value.as_u64().is_some_and(|v| u32::try_from(v).is_ok());
     let text = |value: &Value| value.as_str().is_some_and(|s| !s.contains('\0'));
@@ -217,7 +221,7 @@ fn valid_state(state: &State) -> bool {
     if state.contains_key("owned") != discovery
         || state.contains_key("peers") != discovery
         || (discovery && !restore)
-        || (!discovery && restore && state["restoreName"].as_str().is_none_or(str::is_empty))
+        || (!discovery && restore && !state["restoreName"].as_str().is_some_and(local_output_name))
         || state.contains_key("restoreId") != restore
         || state.contains_key("groupModuleId") != group
     {
@@ -767,8 +771,9 @@ pub fn select(
     for sink in sinks {
         sink_names.push(sink_name(sink)?);
     }
-    let airplay_name = local_name.starts_with("raop_sink.") || local_name.starts_with(GROUP_PREFIX);
-    if !local_name.is_empty() && (airplay_name || !sink_names.contains(&local_name)) {
+    if !local_name.is_empty()
+        && (!local_output_name(local_name) || !sink_names.contains(&local_name))
+    {
         return refuse("The local output is no longer available.");
     }
     if names.iter().any(|name| {
