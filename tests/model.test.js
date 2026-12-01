@@ -224,3 +224,15 @@ test("sink availability: one name and flag per line; a failed script hides nothi
   ])
     assert.deepEqual(Model.parseSinkAvailability(raw), expected, JSON.stringify(raw))
 })
+
+test("a stream's icon name is a theme name only, never a path or URL", () => {
+  for (const name of ["firefox", "org.gnome.Rhythmbox3", "spotify-client", "audio_x", "gtk+3"])
+    assert.equal(Model.isThemeIconName(name), true, name)
+  for (const value of [
+    "/tmp/fifo", "file:///tmp/fifo", "file:/tmp/fifo", "~/icon.png", "../../tmp/fifo", "icons/x", "a\\b",
+    "https://example.invalid/icon.png", "image://icon/x", ".hidden", "-x", "", " firefox", "fire fox",
+    "x\n", "a".repeat(256), null, undefined, 42, ["firefox"],
+  ])
+    assert.equal(Model.isThemeIconName(value), false, JSON.stringify(value))
+  assert.equal(Model.isThemeIconName("a".repeat(255)), true, "the longest name")
+})
