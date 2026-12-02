@@ -874,6 +874,17 @@ else:
                 limited = f"Anywhere ALLOW IN {source}"
                 self.assertEqual(self.verify(status(limited), "192.0.2.39")["state"], "missing")
 
+    def test_ipv6_deny_with_distinct_endpoint_ports_only_applies_to_ipv6(self):
+        self.fakes.routes({**ON_LINK, "2001:db8::7": {"dev": "wlan0"}})
+        rules = status(
+            "6001:6002/udp (v6) on wlan0 DENY IN 1024:65535/udp (v6) (log)",
+            "6001:6002/udp on wlan0 ALLOW IN 192.0.2.0/24",
+            "6001:6002/udp on wlan0 ALLOW IN 2001:db8::/64",
+        )
+        for peer, expected in (("192.0.2.39", "open"), ("2001:db8::7", "conflict")):
+            with self.subTest(peer=peer):
+                self.assertEqual(self.verify(rules, peer)["state"], expected)
+
     def test_route_requires_a_string_interface_and_valid_gateway(self):
         for invalid in ({"dev": None}, {"dev": True}, {"dev": 42}, {"dev": "wlan0", "gateway": False}):
             with self.subTest(route=invalid):

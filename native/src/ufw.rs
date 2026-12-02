@@ -712,7 +712,11 @@ fn status_v6(destination: &str, source: &str) -> Option<bool> {
         return Some(true);
     }
     if source.contains(" (v6)") && destination.contains(" (v6)") {
-        return None;
+        // When both endpoints use the same application profile, UFW pairs
+        // each port with itself. Distinct ports can only be IPv6 markers.
+        let source_port = source.split_ascii_whitespace().next()?;
+        let destination_port = destination.split_ascii_whitespace().next()?;
+        return (source_port != destination_port).then_some(true);
     }
     Some(false)
 }
