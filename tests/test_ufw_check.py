@@ -858,6 +858,18 @@ else:
         self.assertEqual(result["state"], "conflict")
         self.assertFalse(result["legacy"])
 
+    def test_expanded_v6_profile_with_explicit_address_or_paired_profiles(self):
+        self.fakes.routes({**ON_LINK, "2001:db8::7": {"dev": "wlan0"}})
+        for spec, row, peer in (
+            ("to 2001:db8::1 app v6", "2001:db8::1 {port}/udp (v6) DENY IN Anywhere (v6)", "2001:db8::7"),
+            ("from 2001:db8::/64 app v6", "Anywhere (v6) DENY IN 2001:db8::/64 {port}/udp (v6)", "2001:db8::7"),
+            ("from any app v6 to any app v6", "{port}/udp (v6) DENY IN {port}/udp (v6)", "192.0.2.39"),
+        ):
+            with self.subTest(spec=spec):
+                listing = HEADER + f"\nufw deny {spec} comment 'studio'\n"
+                rows = [row.format(port=port) + " # studio" for port in (6001, 6002)]
+                self.assertEqual(self.verify(status(*rows), peer, listing=listing)["state"], "conflict")
+
     def test_source_port_restrictions_affect_denies_and_do_not_guarantee_access(self):
         allow = "6001:6002/udp on wlan0 ALLOW IN 192.0.2.0/24"
         for source, expected in (

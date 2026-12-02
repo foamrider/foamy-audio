@@ -971,7 +971,10 @@ fn status_rules(output: &str, configured: &[&str]) -> Result<Vec<Rule>, String> 
                 // several ports bearing its name in parentheses in verbose status.
                 let v6 = status_v6(fields.0, fields.3);
                 let normalize = |field: &str| {
-                    if v6 == Some(true) {
+                    // An explicit address already identifies the family.
+                    // Any "(v6)" after its port is the application name.
+                    let first = field.split_ascii_whitespace().next().unwrap_or("");
+                    if v6 == Some(true) && network(first, false).is_none() {
                         field.replace(" (v6)", "")
                     } else {
                         field.to_owned()
