@@ -870,6 +870,25 @@ else:
                 rows = [row.format(port=port) + " # studio" for port in (6001, 6002)]
                 self.assertEqual(self.verify(status(*rows), peer, listing=listing)["state"], "conflict")
 
+    def test_profile_expansion_preserves_networks_across_ufw_reads(self):
+        self.fakes.routes({"2001:db8::7": {"dev": "wlan0"}})
+        for endpoint in ("from", "to"):
+            with self.subTest(endpoint=endpoint):
+                rows = []
+                commands = []
+                for subnet in ("2001:db8::/64", "2001:db8:1::/64"):
+                    commands.append(f"ufw deny {endpoint} {subnet} app v6 comment 'studio'")
+                    for port in (6001, 6002):
+                        field = f"{subnet} {port}/udp (v6)"
+                        dest, source = (field, "Anywhere (v6)") if endpoint == "to" else ("Anywhere (v6)", field)
+                        rows.append(f"{dest} DENY IN {source} # studio")
+                listing = HEADER + "\n" + "\n".join(commands) + "\n"
+                self.assertEqual(self.verify(status(*rows), "2001:db8::7", listing=listing)["state"], "conflict")
+                self.fakes.queue("pkexec", status(*rows), HEADER + "\n" + commands[1] + "\n")
+                result = self.ufw("verify", "--peer", "2001:db8::7")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("do not agree", reply(result)["details"])
+
     def test_source_port_restrictions_affect_denies_and_do_not_guarantee_access(self):
         allow = "6001:6002/udp on wlan0 ALLOW IN 192.0.2.0/24"
         for source, expected in (

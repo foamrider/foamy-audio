@@ -45,7 +45,7 @@ const REPLY: &str = "REPLY";
 // ---- networks --------------------------------------------------------------
 
 /// An IP network with its host bits cleared (Python's `ip_network`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Net {
     pub addr: IpAddr,
     pub prefix: u8,
@@ -799,6 +799,8 @@ const AMBIGUOUS: &str = "Cannot determine UFW rule boundaries from the configure
 struct RowKey<'a> {
     action: &'a str,
     direction: &'a str,
+    source: Option<Net>,
+    destination: Option<Net>,
     legacy: bool,
     first_line: Option<&'a str>,
 }
@@ -821,9 +823,28 @@ fn configured_key<'a>(spec: &'a str, comment: Option<&'a str>) -> Result<RowKey<
     } else {
         "IN"
     };
+    // Expansion changes the displayed ports, but cannot change either
+    // network. A quoted application name may itself contain "from" or "to".
+    let mut source = None;
+    let mut destination = None;
+    for unquoted in args.split('\'').step_by(2) {
+        let mut words = unquoted.split_ascii_whitespace().peekable();
+        while let Some(word) = words.next() {
+            let endpoint = match word {
+                "from" => &mut source,
+                "to" => &mut destination,
+                _ => continue,
+            };
+            if let Some(net) = words.peek().and_then(|value| network(value, false)) {
+                *endpoint = Some(net);
+            }
+        }
+    }
     Ok(RowKey {
         action,
         direction,
+        source,
+        destination,
         legacy: spec == "ufw allow 6001:6002/udp",
         first_line: comment.and_then(|s| s.split('\n').next()),
     })
@@ -834,11 +855,22 @@ fn status_row(line: &str) -> Option<(StatusFields<'_>, RowKey<'_>)> {
         .split_once(" # ")
         .map_or((line, None), |(r, c)| (r, Some(c)));
     let fields = split_rule(py::strip(row))?;
+    let row_network = |field: &str| {
+        let first = field.split_ascii_whitespace().next()?;
+        // A portless address may include both a prefix and a protocol suffix.
+        let address = first
+            .rsplit_once('/')
+            .filter(|(_, suffix)| suffix.starts_with(char::is_alphabetic))
+            .map_or(first, |(address, _)| address);
+        network(address, false)
+    };
     Some((
         fields,
         RowKey {
             action: fields.1,
             direction: fields.2,
+            source: row_network(fields.3),
+            destination: row_network(fields.0),
             legacy: legacy_shape(fields),
             first_line: first,
         },
