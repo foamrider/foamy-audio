@@ -508,14 +508,20 @@ pub fn scope_for(peer: IpAddr, runner: &mut dyn Runner) -> Result<Scope, String>
             .ok_or("ip returned an unexpected route")?,
         _ => return Err("ip returned an unexpected route".into()),
     };
-    let dev = py::str_of(route.get("dev").unwrap_or(&Value::String(String::new())));
+    let dev = route.get("dev").and_then(Value::as_str).unwrap_or("");
     let interface = dev.split('@').next().unwrap_or("").to_string();
     if !valid_interface(&interface) {
         return Err(format!("No local interface reaches {shown}."));
     }
     // A routed speaker (not on the local subnet) gets a rule for its address only.
     let mut net = Net::host(peer);
-    if !route.contains_key("gateway") {
+    let on_link = match route.get("gateway") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(gateway)) if gateway.is_empty() => true,
+        Some(Value::String(gateway)) if address(gateway).is_some() => false,
+        _ => return Err("ip returned an unexpected route".into()),
+    };
+    if on_link {
         let family = if peer.is_ipv6() { "-6" } else { "-4" };
         let links = parse_json(&run_local(
             runner,
@@ -560,7 +566,7 @@ struct Rule {
     ports: u8,
     interface: String,
     network: Option<Net>,
-    v6: bool,
+    v6: Option<bool>,
     plain_destination: bool,
     owned: bool,
     legacy: bool,
@@ -689,13 +695,62 @@ fn legacy_shape((dest, action, direction, source): StatusFields<'_>) -> bool {
         }
 }
 
+// UFW can print the same "(v6)" for a port's application name and its
+// address family. An explicit address or an Anywhere endpoint settles it.
+fn status_v6(destination: &str, source: &str) -> Option<bool> {
+    for field in [source, destination] {
+        let first = field.split_ascii_whitespace().next()?;
+        let value = first.strip_suffix("/udp").unwrap_or(first);
+        if let Some(net) = network(value, false) {
+            return Some(net.addr.is_ipv6());
+        }
+        if value == "Anywhere" {
+            return Some(field.contains(" (v6)"));
+        }
+    }
+    if source.contains(" (v6))") || destination.contains(" (v6))") {
+        return Some(true);
+    }
+    if source.contains(" (v6)") && destination.contains(" (v6)") {
+        return None;
+    }
+    Some(false)
+}
+
+// A source port limits the traffic a rule can cover. For a deny this
+// can block a speaker, but an allow cannot establish full reachability.
+fn rule_source(source: &str, action: &str) -> Option<Option<Net>> {
+    let endpoint = py::strip(source.split(" (").next()?);
+    let endpoint = endpoint.strip_suffix("/udp").unwrap_or(endpoint);
+    if endpoint == "Anywhere" {
+        return Some(None);
+    }
+    if let Some(net) = network(endpoint, false) {
+        return Some(Some(net));
+    }
+    let (address, ports) = endpoint.rsplit_once(' ').unwrap_or(("", endpoint));
+    let valid_port = |value: &str| value.parse::<u16>().is_ok();
+    if action == "ALLOW"
+        || !ports.split(',').all(|part| match part.split_once(':') {
+            Some((low, high)) => valid_port(low) && valid_port(high),
+            None => valid_port(part),
+        })
+    {
+        return None;
+    }
+    if address.is_empty() {
+        Some(None)
+    } else {
+        network(address, false).map(Some)
+    }
+}
+
 fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule> {
     let (destination, action, direction, source) = fields;
     if direction != "IN" {
         return None;
     }
-    // A destination application profile may itself be named "v6".
-    let v6 = source.contains("(v6)");
+    let v6 = status_v6(destination, source);
     let mut destination = destination.replace(" (v6)", "");
     // In verbose status UFW prints the numeric ports before the application
     // profile in parentheses, followed by the optional interface.
@@ -707,19 +762,7 @@ fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule
     if ports == 0 {
         return None;
     }
-    // Logging affects exact deletion, but leaves peer coverage unchanged.
-    let source_value = source
-        .strip_suffix(" (log)")
-        .or_else(|| source.strip_suffix(" (log-all)"))
-        .unwrap_or(source)
-        .replace(" (v6)", "");
-    let source_value = py::strip(&source_value);
-    let source_value = source_value.strip_suffix("/udp").unwrap_or(source_value);
-    let network = if source_value == "Anywhere" {
-        None
-    } else {
-        Some(network(source_value, false)?)
-    };
+    let network = rule_source(source, action)?;
     Some(Rule {
         action: action.into(),
         ports,
@@ -922,8 +965,16 @@ fn status_rules(output: &str, configured: &[&str]) -> Result<Vec<Rule>, String> 
             if group.possible > group.ordered.len() {
                 // Families share one configured command. An app can expand to
                 // several ports bearing its name in parentheses in verbose status.
-                let dest = fields.0.replace(" (v6)", "");
-                let source = fields.3.replace(" (v6)", "");
+                let v6 = status_v6(fields.0, fields.3);
+                let normalize = |field: &str| {
+                    if v6 == Some(true) {
+                        field.replace(" (v6)", "")
+                    } else {
+                        field.to_owned()
+                    }
+                };
+                let dest = normalize(fields.0);
+                let source = normalize(fields.3);
                 if !dest.contains('(') && !source.contains('(') {
                     group.plain_rows.insert((dest, source, comment));
                     if group.plain_rows.len() > group.ordered.len() {
@@ -956,7 +1007,7 @@ fn rule_applies(rule: &Rule, peer: &Peer) -> bool {
         return false;
     }
     match rule.network {
-        None => rule.v6 == peer.address.is_ipv6(),
+        None => rule.v6.is_none_or(|v6| v6 == peer.address.is_ipv6()),
         Some(net) => net.contains(peer.address),
     }
 }

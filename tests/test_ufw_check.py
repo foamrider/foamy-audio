@@ -826,7 +826,7 @@ else:
         allow = "6001:6002/udp on wlan0 ALLOW IN 192.0.2.0/24"
         for rule, expected in (
             ("Anywhere/udp DENY IN Anywhere/udp", "conflict"),
-            ("Anywhere/udp DENY IN 192.0.2.0/24/udp", "conflict"),
+            ("Anywhere DENY IN 192.0.2.0/24/udp", "conflict"),
             ("6001:6002/udp (Studio Audio) DENY IN Anywhere", "conflict"),
             ("6001:6002/udp (Music on LAN) on wlan0 DENY IN Anywhere", "conflict"),
             ("Anywhere/tcp DENY IN Anywhere/tcp", "open"),
@@ -850,6 +850,42 @@ else:
                 deny = f"{target} on wlan0 DENY IN {source} (log)"
                 self.assertEqual(self.verify(status(deny, allow), peer)["state"], "conflict")
         self.assertEqual(self.verify(status("::1/udp ALLOW IN Anywhere (v6)"), "2001:db8::7")["state"], "missing")
+
+    def test_expanded_ipv4_profile_named_v6_matches_one_configured_rule(self):
+        listing = HEADER + "\nufw deny v6 comment 'studio'\n"
+        rows = [f"{port}/udp (v6) DENY IN Anywhere # studio" for port in (6001, 6002)]
+        result = self.verify(status(*rows), "192.0.2.39", listing=listing)
+        self.assertEqual(result["state"], "conflict")
+        self.assertFalse(result["legacy"])
+
+    def test_source_port_restrictions_affect_denies_and_do_not_guarantee_access(self):
+        allow = "6001:6002/udp on wlan0 ALLOW IN 192.0.2.0/24"
+        for source, expected in (
+            ("192.0.2.0/24 1024:65535/udp", "conflict"),
+            ("1024:65535/udp", "conflict"),
+            ("6001:6002/udp (Studio Audio)", "conflict"),
+            ("6001:6002/udp (v6)", "conflict"),
+            ("198.51.100.0/24 1024:65535/udp", "open"),
+            ("6001:6002/tcp (Studio Audio)", "open"),
+        ):
+            with self.subTest(source=source):
+                deny = f"Anywhere DENY IN {source}"
+                self.assertEqual(self.verify(status(deny, allow), "192.0.2.39")["state"], expected)
+                limited = f"Anywhere ALLOW IN {source}"
+                self.assertEqual(self.verify(status(limited), "192.0.2.39")["state"], "missing")
+
+    def test_route_requires_a_string_interface_and_valid_gateway(self):
+        for invalid in ({"dev": None}, {"dev": True}, {"dev": 42}, {"dev": "wlan0", "gateway": False}):
+            with self.subTest(route=invalid):
+                self.fakes.routes({"192.0.2.39": invalid})
+                result = self.ufw("open", "--peer", "192.0.2.39")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.pkexec_calls(), [])
+        for empty in (None, ""):
+            with self.subTest(gateway=empty):
+                self.fakes.routes({"192.0.2.39": {"dev": "wlan0", "gateway": empty}})
+                self.fakes.queue("pkexec", EMPTY, "Rule added")
+                self.assertEqual(reply(self.ufw("open", "--peer", "192.0.2.39"))["rules"], [LAN])
 
     def test_logged_ipv6_wide_rule_does_not_offer_the_unlogged_delete(self):
         text = status("6001:6002/udp (v6) ALLOW IN Anywhere (v6)    (log-all) # Foamy Audio AirPlay")
