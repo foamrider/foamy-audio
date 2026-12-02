@@ -8,6 +8,7 @@
 //! later. Only `/usr/bin/ufw` is elevated (`/usr/bin/pkexec`), always with
 //! arguments built here.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
@@ -621,10 +622,18 @@ fn split_rule(rule: &str) -> Option<(&str, &str, &str, &str)> {
         (!source.is_empty()).then_some((action, direction, source.len()))
     };
     let mut previous_space = true;
+    let mut parentheses = 0_usize;
     for (at, c) in rule.char_indices() {
+        // Verbose status puts configurable application names in parentheses.
+        match c {
+            '(' => parentheses += 1,
+            ')' => parentheses = parentheses.saturating_sub(1),
+            _ => {}
+        }
         let space = py::is_space(c);
         // The shortest destination ends where a whitespace run starts.
         if space
+            && parentheses == 0
             && !previous_space
             && let Some((action, direction, source)) = tail(&rule[at..])
         {
@@ -663,50 +672,259 @@ fn plain_destination(text: &str) -> bool {
     rest.is_empty()
 }
 
-fn parse_rules(output: &str) -> Vec<Rule> {
-    let mut rules = Vec::new();
-    let tag = user_comment();
-    // UFW emits LF-delimited rows. Other whitespace is part of the comment
-    // and matters when UFW matches a delete against the original rule.
-    for line in output.split('\n') {
-        let (rule, comment) = line.split_once(" # ").unwrap_or((line, ""));
-        let Some((destination, action, direction, source)) = split_rule(py::strip(rule)) else {
-            continue;
-        };
-        if direction != "IN" {
-            continue;
-        }
-        let (ports, interface) = covers_ports(destination);
-        if ports == 0 {
-            continue;
-        }
-        let source_value = source.replace(" (v6)", "");
-        let source_value = py::strip(&source_value);
-        let network = if source_value == "Anywhere" {
-            None
-        } else {
-            match network(source_value, false) {
-                Some(net) => Some(net),
-                None => continue,
-            }
-        };
-        rules.push(Rule {
-            action: action.into(),
-            ports,
-            interface,
-            network,
-            v6: destination.contains("(v6)") || source.contains("(v6)"),
-            // A destination address limits which local address is reachable.
-            plain_destination: plain_destination(py::strip(destination)),
-            owned: comment == COMMENT || comment == tag,
-            // Only the original unrestricted rule matches the legacy delete command.
-            legacy: comment == COMMENT
-                && action == "ALLOW"
-                && network.is_none()
-                && destination.strip_suffix(" (v6)").unwrap_or(destination) == LEGACY_PORTS,
-        });
+type StatusFields<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+fn legacy_shape((dest, action, direction, source): StatusFields<'_>) -> bool {
+    dest.strip_suffix(" (v6)").unwrap_or(dest) == LEGACY_PORTS
+        && action == "ALLOW"
+        && direction == "IN"
+        && matches!(source, "Anywhere" | "Anywhere (v6)")
+}
+
+fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule> {
+    let (destination, action, direction, source) = fields;
+    if direction != "IN" {
+        return None;
     }
-    rules
+    let (ports, interface) = covers_ports(destination);
+    if ports == 0 {
+        return None;
+    }
+    // Logging affects exact deletion, but leaves peer coverage unchanged.
+    let source_value = source
+        .strip_suffix(" (log)")
+        .or_else(|| source.strip_suffix(" (log-all)"))
+        .unwrap_or(source)
+        .replace(" (v6)", "");
+    let source_value = py::strip(&source_value);
+    let network = if source_value == "Anywhere" {
+        None
+    } else {
+        Some(network(source_value, false)?)
+    };
+    Some(Rule {
+        action: action.into(),
+        ports,
+        interface,
+        network,
+        v6: destination.contains("(v6)") || source.contains("(v6)"),
+        // A destination address limits which local address is reachable.
+        plain_destination: plain_destination(py::strip(destination)),
+        owned: comment == COMMENT || comment == tag,
+        // Only the original unrestricted rule matches the legacy delete command.
+        legacy: comment == COMMENT && legacy_shape(fields),
+    })
+}
+
+// UFW app names can also be single-quoted. Only the final quoted argument
+// preceded by the comment keyword carries a rule comment. Neither value can
+// contain an apostrophe in UFW 0.36.2.
+fn configured_comment(rule: &str) -> Option<(&str, &str)> {
+    let (before, comment) = rule.strip_suffix('\'')?.rsplit_once('\'')?;
+    Some((before.strip_suffix(" comment ")?, comment))
+}
+
+const DISAGREE: &str = "UFW status and configured rules do not agree. Run Verify again.";
+const AMBIGUOUS: &str = "Cannot determine UFW rule boundaries from the configured comments.";
+
+// Within each direction, UFW prints rules in the same order in both reports.
+// "show added" folds identical commands across IP families and app ports.
+// Group by fields both serializers expose, including the first comment line.
+#[derive(PartialEq, Eq, Hash)]
+struct RowKey<'a> {
+    action: &'a str,
+    direction: &'a str,
+    legacy: bool,
+    first_line: Option<&'a str>,
+}
+
+fn configured_key<'a>(spec: &'a str, comment: Option<&'a str>) -> Result<RowKey<'a>, String> {
+    let command = spec.strip_prefix("ufw ").ok_or(DISAGREE)?;
+    let route = command.strip_prefix("route ");
+    let (action, args) = route.unwrap_or(command).split_once(' ').ok_or(DISAGREE)?;
+    let action = match action {
+        "allow" => "ALLOW",
+        "deny" => "DENY",
+        "reject" => "REJECT",
+        "limit" => "LIMIT",
+        _ => return Err(DISAGREE.into()),
+    };
+    let direction = if route.is_some() {
+        "FWD"
+    } else if args.starts_with("out ") {
+        "OUT"
+    } else {
+        "IN"
+    };
+    Ok(RowKey {
+        action,
+        direction,
+        legacy: spec == "ufw allow 6001:6002/udp",
+        first_line: comment.and_then(|s| s.split('\n').next()),
+    })
+}
+
+fn status_row(line: &str) -> Option<(StatusFields<'_>, RowKey<'_>)> {
+    let (row, first) = line
+        .split_once(" # ")
+        .map_or((line, None), |(r, c)| (r, Some(c)));
+    let fields = split_rule(py::strip(row))?;
+    Some((
+        fields,
+        RowKey {
+            action: fields.1,
+            direction: fields.2,
+            legacy: legacy_shape(fields),
+            first_line: first,
+        },
+    ))
+}
+
+#[derive(Default)]
+struct CommentGroup<'a> {
+    ordered: Vec<&'a str>,
+    seen: HashMap<&'a str, bool>,
+    lengths: BTreeSet<usize>,
+    possible: usize,
+    consumed: usize,
+    plain_rows: HashSet<(String, String, &'a str)>,
+}
+
+impl<'a> CommentGroup<'a> {
+    fn add(&mut self, comment: &'a str) {
+        self.ordered.push(comment);
+        self.seen.insert(comment, false);
+        self.lengths.insert(comment.len());
+    }
+
+    fn consume<'s>(
+        &mut self,
+        text: &'s str,
+        budget: &mut usize,
+    ) -> Result<(&'s str, &'s str), String> {
+        // Every configured command has at least one real status row. If the
+        // upper bound equals that count, each apparent start in this group is
+        // real and the original configured order gives its complete comment.
+        let length = if self.seen.len() == 1 {
+            self.ordered[0].len()
+        } else if self.possible == self.ordered.len() {
+            let expected = self.ordered.get(self.consumed).ok_or(DISAGREE)?;
+            if !text.starts_with(expected) {
+                return Err(DISAGREE.into());
+            }
+            expected.len()
+        } else {
+            let mut matched = None;
+            // Index distinct byte lengths for this first line, then look up the
+            // complete value. Bound total comparison work across all lookups.
+            for &len in self.lengths.range(..=text.len()) {
+                *budget = budget.checked_sub(1).ok_or(AMBIGUOUS)?;
+                let Some((value, rest)) = text.split_at_checked(len) else {
+                    continue;
+                };
+                if !rest.is_empty() && !rest.starts_with('\n') {
+                    continue;
+                }
+                *budget = budget.checked_sub(len + 1).ok_or(AMBIGUOUS)?;
+                if !self.seen.contains_key(value) {
+                    continue;
+                }
+                let next = rest
+                    .strip_prefix('\n')
+                    .unwrap_or(rest)
+                    .split('\n')
+                    .next()
+                    .unwrap_or("");
+                *budget = budget.checked_sub(next.len()).ok_or(AMBIGUOUS)?;
+                if (next.is_empty() || status_row(next).is_some()) && matched.replace(len).is_some()
+                {
+                    return Err(AMBIGUOUS.into());
+                }
+            }
+            matched.ok_or(DISAGREE)?
+        };
+        let (comment, rest) = text.split_at_checked(length).ok_or(DISAGREE)?;
+        let next = if rest.is_empty() {
+            rest
+        } else {
+            rest.strip_prefix('\n').ok_or(DISAGREE)?
+        };
+        *self.seen.get_mut(comment).ok_or(DISAGREE)? = true;
+        self.consumed += 1;
+        Ok((comment, next))
+    }
+}
+
+fn status_rules(output: &str, configured: &[&str]) -> Result<Vec<Rule>, String> {
+    let mut groups = HashMap::<_, CommentGroup>::new();
+    for &rule in configured {
+        let (spec, comment) = configured_comment(rule).map_or((rule, None), |(s, c)| (s, Some(c)));
+        groups
+            .entry(configured_key(spec, comment)?)
+            .or_default()
+            .add(comment.unwrap_or(""));
+    }
+    let confirm = output.contains(" # ");
+    if confirm {
+        // A physical line inside a comment can only increase this upper bound.
+        for line in output.split('\n') {
+            if let Some((_, key)) = status_row(line)
+                && let Some(group) = groups.get_mut(&key)
+            {
+                group.possible += 1;
+            }
+        }
+    }
+    let tag = user_comment();
+    let mut rules = Vec::new();
+    let mut budget = 8 * (output.len() + 1);
+    let mut rest = output;
+    let mut in_table = false;
+    while !rest.is_empty() {
+        let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+        let Some((fields, key)) = status_row(line) else {
+            if (in_table && !line.is_empty()) || line.contains(" # ") {
+                return Err(DISAGREE.into());
+            }
+            rest = next;
+            continue;
+        };
+        in_table = true;
+        let mut comment = "";
+        let current = rest;
+        rest = next;
+        if confirm {
+            let group = groups.get_mut(&key).ok_or(DISAGREE)?;
+            if let Some(first) = key.first_line {
+                (comment, rest) =
+                    group.consume(&current[line.len() - first.len()..], &mut budget)?;
+            } else {
+                group.consume("", &mut budget)?;
+            }
+            if group.possible > group.ordered.len() {
+                // Families share one configured command. An app can expand to
+                // several ports bearing its name in parentheses in verbose status.
+                let dest = fields.0.replace(" (v6)", "");
+                let source = fields.3.replace(" (v6)", "");
+                if !dest.contains('(') && !source.contains('(') {
+                    group.plain_rows.insert((dest, source, comment));
+                    if group.plain_rows.len() > group.ordered.len() {
+                        return Err(DISAGREE.into());
+                    }
+                }
+            }
+        }
+        if let Some(rule) = parse_rule(fields, comment, &tag) {
+            rules.push(rule);
+        }
+    }
+    if groups
+        .values()
+        .any(|g| g.consumed < g.ordered.len() || g.seen.values().any(|v| !v))
+    {
+        return Err(DISAGREE.into());
+    }
+    Ok(rules)
 }
 
 /// A speaker to check: its address and the interface that reaches it.
@@ -725,7 +943,7 @@ fn rule_applies(rule: &Rule, peer: &Peer) -> bool {
     }
 }
 
-fn inspect_status(output: &str, peers: &[Peer]) -> Result<Value, String> {
+fn inspect_status(output: &str, peers: &[Peer], configured: &[&str]) -> Result<Value, String> {
     let details = py::strip(output);
     let header = output.lines().next();
     if header == Some("Status: inactive") {
@@ -736,7 +954,7 @@ fn inspect_status(output: &str, peers: &[Peer]) -> Result<Value, String> {
     if header != Some("Status: active") {
         return Err("UFW returned an unrecognized status.".into());
     }
-    let rules = parse_rules(output);
+    let rules = status_rules(output, configured)?;
     let legacy = rules.iter().any(|rule| rule.legacy);
     let owned = rules
         .iter()
@@ -802,17 +1020,15 @@ pub fn verify(
             interface: scope_for(address, local)?.interface,
         });
     }
-    let mut status = inspect_status(&run_ufw(ufw, &STATUS_COMMAND, None)?, &checked)?;
-    if status["legacy"] == true {
-        // Status prints raw comments, so a matching line may be only the
-        // first line of a longer comment. Confirm the complete rule.
-        let listing = run_ufw(ufw, &ADDED_COMMAND, None)?;
-        let legacy = format!("ufw allow {LEGACY_PORTS} comment '{COMMENT}'");
-        status["legacy"] = configured_rules(&listing)?
-            .contains(&legacy.as_str())
-            .into();
-    }
-    Ok(status)
+    let output = run_ufw(ufw, &STATUS_COMMAND, None)?;
+    let listing;
+    let configured = if output.starts_with("Status: active\n") && output.contains(" # ") {
+        listing = run_ufw(ufw, &ADDED_COMMAND, None)?;
+        configured_rules(&listing)?
+    } else {
+        Vec::new()
+    };
+    inspect_status(&output, &checked, &configured)
 }
 
 pub fn apply(
@@ -1047,8 +1263,11 @@ mod tests {
         }
     }
 
+    const SCOPED_RULE: &str = "ufw allow in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp comment 'Foamy Audio AirPlay'";
+    const LEGACY_RULE: &str = "ufw allow 6001:6002/udp comment 'Foamy Audio AirPlay'";
+
     fn state(rules: &[&str], peers: &[Peer]) -> String {
-        inspect_status(&status(rules), peers).unwrap()["state"]
+        inspect_status(&status(rules), peers, &[]).unwrap()["state"]
             .as_str()
             .unwrap()
             .to_string()
@@ -1193,12 +1412,9 @@ mod tests {
     fn inspect_cases() {
         let one = || [speaker()];
         assert_eq!(
-            state(
-                &[
+            inspect_status(&status(&[
                     "6001:6002/udp on wlan0      ALLOW IN    192.0.2.0/24               # Foamy Audio AirPlay"
-                ],
-                &one()
-            ),
+                ]), &one(), &[SCOPED_RULE]).unwrap()["state"],
             "open"
         );
         assert_eq!(
@@ -1215,12 +1431,15 @@ mod tests {
             "6001:6002/udp              ALLOW IN    Anywhere                   # Foamy Audio AirPlay",
             "6001:6002/udp (v6)         ALLOW IN    Anywhere (v6)              # Foamy Audio AirPlay",
         ];
-        let result = inspect_status(&status(&legacy), &one()).unwrap();
+        let result = inspect_status(&status(&legacy), &one(), &[LEGACY_RULE]).unwrap();
         assert_eq!(
             (result["state"].as_str(), result["legacy"].as_bool()),
             (Some("wide"), Some(true))
         );
-        assert_eq!(state(&legacy, &[]), "wide");
+        assert_eq!(
+            inspect_status(&status(&legacy), &[], &[LEGACY_RULE]).unwrap()["state"],
+            "wide"
+        );
         for rule in [
             "6001:6002/udp on eth0       ALLOW IN    192.0.2.0/24",
             "6001:6002/udp              ALLOW IN    198.51.100.0/24",
@@ -1271,21 +1490,18 @@ mod tests {
             "missing"
         );
         assert_eq!(
-            state(
-                &[
+            inspect_status(&status(&[
                     "6001:6002/udp on wlan0      ALLOW IN    192.0.2.0/24               # Foamy Audio AirPlay"
-                ],
-                &[]
-            ),
+                ]), &[], &[SCOPED_RULE]).unwrap()["state"],
             "present"
         );
         assert_eq!(state(&[], &[]), "missing");
         assert_eq!(
-            inspect_status("Status: inactive", &[]).unwrap()["state"],
+            inspect_status("Status: inactive", &[], &[]).unwrap()["state"],
             "inactive"
         );
         assert_eq!(
-            inspect_status("permission denied", &[]).unwrap_err(),
+            inspect_status("permission denied", &[], &[]).unwrap_err(),
             "UFW returned an unrecognized status."
         );
     }
@@ -1300,19 +1516,23 @@ mod tests {
             "6001:6002/udp              ALLOW IN    Anywhere                   # Foamy Audio AirPlay",
             "6001:6002/udp (v6)         ALLOW IN    Anywhere (v6)              # Foamy Audio AirPlay",
         ];
-        let result = inspect_status(&status(&rules), &[speaker()]).unwrap();
+        let result =
+            inspect_status(&status(&rules), &[speaker()], &[SCOPED_RULE, LEGACY_RULE]).unwrap();
         assert_eq!(
             (result["state"].as_str(), result["legacy"].as_bool()),
             (Some("wide"), Some(true))
         );
-        assert_eq!(state(&rules, &[]), "wide");
+        assert_eq!(
+            inspect_status(&status(&rules), &[], &[SCOPED_RULE, LEGACY_RULE]).unwrap()["state"],
+            "wide"
+        );
         // Another program's rule from anywhere, on an interface the speaker
         // is not on, still exposes the ports there.
         let rules = [
             "6001:6002/udp on wlan0      ALLOW IN    192.0.2.0/24",
             "6001:6002/udp on eth0       ALLOW IN    Anywhere",
         ];
-        let result = inspect_status(&status(&rules), &[speaker()]).unwrap();
+        let result = inspect_status(&status(&rules), &[speaker()], &[]).unwrap();
         assert_eq!(
             (result["state"].as_str(), result["legacy"].as_bool()),
             (Some("wide"), Some(false))
