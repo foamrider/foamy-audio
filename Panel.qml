@@ -1,19 +1,17 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import qs.Commons
 import qs.Ui
 import "kit"
 import "Model.js" as Model
 import "Preferences.js" as Schema
-import "kit/FoamyNative.js" as FoamyNative
 import "kit/FoamyText.js" as FoamyText
 
 // The bar widget (one per monitor on 4.5). Shared state lives in the
 // AudioService singleton; this file owns the bar button, the popup with its
-// row snapshots, settings saving and the firewall helper. AudioView draws the
-// popup body from the API below (preview/Preview.qml feeds a mock of it).
+// row snapshots and settings saving. AudioView draws the popup body from the
+// API below (preview/Preview.qml feeds a mock of it).
 Panel {
   id: root
   ipcTarget: "foamy.audio"
@@ -204,6 +202,8 @@ Panel {
       toggleNodeMute(node)
   }
 
+  // A desktop entry's Icon= may be an absolute path; a stream's own icon
+  // name never reaches this (see streamIconSource).
   function appIconSource(icon) {
     var value = String(icon || "")
     if (!value)
@@ -217,9 +217,10 @@ Panel {
 
   function streamIconSource(node) {
     var properties = Model.nodeProps(node)
-    var supplied = appIconSource(properties["application.icon-name"])
-    if (supplied)
-      return supplied
+    var supplied = properties["application.icon-name"]
+    var themed = Model.isThemeIconName(supplied) ? Quickshell.iconPath(supplied, true) : ""
+    if (themed)
+      return themed
     // Some streams omit an icon or desktop ID; resolve the installed app by
     // identity. Reading the list makes a binding re-run once the entries load.
     void DesktopEntries.applications.values
@@ -277,76 +278,14 @@ Panel {
   }
 
   // ---- Firewall (Settings → AirPlay firewall) ------------------------------
-  property string firewallState: ""
-  property string firewallMessage: ""
-  property bool firewallLegacy: false
-  readonly property bool firewallBusy: firewallProcess.running
-  readonly property var firewallMessages: ({
-      open: "The speakers can reach PipeWire.",
-      wide: "Ports are open to every network. Remove the rule, then apply to limit it to this network.",
-      missing: "No rule lets the speakers in. Apply to allow this network.",
-      present: "A Foamy Audio rule exists. Find speakers to check it.",
-      conflict: "A blocking rule may affect AirPlay. Review the UFW rules.",
-      inactive: "UFW is inactive.",
-      applied: "Rule added for this network. Verify to check.",
-      removed: "Foamy Audio rules removed.",
-      none: "No Foamy Audio rules to remove.",
-      nopeers: "No AirPlay speakers found yet."
-    })
+  readonly property string firewallState: AudioService.firewallState
+  readonly property string firewallMessage: AudioService.firewallMessage
+  readonly property bool firewallLegacy: AudioService.firewallLegacy
+  readonly property bool firewallBusy: AudioService.firewallBusy
+  readonly property string firewallPending: AudioService.firewallPending
 
   function firewallAction(action) {
-    if (firewallProcess.running)
-      return
-    var command = [action]
-    if (action !== "remove") {
-      var peers = AudioService.airplayPeers
-      for (var i = 0; i < peers.length; i++)
-        if (peers[i] && peers[i].address)
-          command.push("--peer", String(peers[i].address))
-    } else if (firewallLegacy) {
-      command.push("--legacy")
-    }
-    firewallState = ""
-    firewallMessage = ""
-    firewallProcess.command = FoamyNative.command(AudioService.pluginDir, "foamy-audio-helper", ["ufw"].concat(command))
-    firewallProcess.running = true
-  }
-
-  Process {
-    id: firewallProcess
-    stdout: StdioCollector {
-      id: firewallOutput
-      waitForEnd: true
-    }
-    stderr: StdioCollector {
-      id: firewallErrors
-      waitForEnd: true
-    }
-    onExited: function (code) {
-      if (FoamyNative.unavailable(code)) {
-        // No helper for this CPU: say so; firewall actions only run on request.
-        root.firewallState = "error"
-        root.firewallMessage = FoamyNative.UNAVAILABLE_TEXT
-        return
-      }
-      try {
-        var result = JSON.parse(firewallOutput.text)
-        if (!result.state || typeof result.message !== "string" || typeof result.details !== "string")
-          throw new Error("Invalid UFW helper response")
-        root.firewallState = code === 0 ? result.state : "error"
-        if (result.legacy !== undefined)
-          root.firewallLegacy = result.legacy === true
-        if (result.state === "removed")
-          root.firewallLegacy = false
-        root.firewallMessage = result.details === "Administrator authorization was cancelled or denied." ? "Authorization cancelled or denied." : root.firewallMessages[root.firewallState] || result.message
-        if (code !== 0)
-          console.warn("Foamy Audio UFW:", result.details)
-      } catch (error) {
-        root.firewallState = "error"
-        root.firewallMessage = "Could not complete the UFW check."
-        console.warn("Foamy Audio UFW:", firewallErrors.text.trim() || String(error))
-      }
-    }
+    AudioService.firewallAction(action)
   }
 
   // ---- IPC (one handler per shell) ---------------------------------------

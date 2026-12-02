@@ -12,8 +12,12 @@
 //! ```
 //!
 //! Options take `--name value` or `--name=value`, may repeat (the last
-//! wins; `--peer` collects), `--` ends them and `-h`/`--help` prints usage
-//! (exit 0). Anything else that starts with `-`, a missing or extra argument
+//! wins; `--peer` collects), `--` ends them and `-h`/`--help` in an option's
+//! place (or the command's, for `airplay`) prints usage (exit 0); in an
+//! option's place only when the other arguments parse, else it is the usage
+//! error below. As an option's value or after `--` it is a value like any
+//! other. Anything else
+//! that starts with `-`, a missing or extra argument
 //! or a non-UTF-8 argument is a usage error, exit 2: `airplay` and `ufw` then
 //! still print their JSON error reply (see below), `microphone-peak` prints
 //! usage on stderr. (Python's argparse printed usage on stderr and nothing on
@@ -30,6 +34,14 @@
 //! One compact JSON line on stdout for every outcome. Children: `pactl` and
 //! `avahi-browse`, 12 s each, with the caller's environment.
 //!
+//! Commands run one at a time, also across helpers of different shells:
+//! each holds an exclusive `flock` on
+//! `${XDG_RUNTIME_DIR:-/run/user/<uid>}/foamy-audio-airplay.lock` (created
+//! with mode 0600; a symlink, a non-regular file or another user's file is
+//! an error) from before it reads the state until it is done. The next one
+//! waits for it at most 30 s, then fails with `"AirPlay helper failed:
+//! another AirPlay command did not finish within 30 seconds"` exit 1.
+//!
 //! - `start`: `pactl list modules short`; a line whose second field is
 //!   `module-raop-discover` or `libpipewire-module-raop-discover` and whose
 //!   first is an integer is a discovery module. The remembered `moduleId` if
@@ -37,8 +49,13 @@
 //!   unloaded by us), else, when
 //!   `/usr/lib/pipewire-0.3/libpipewire-module-raop-discover.so` is a file,
 //!   `pactl load-module module-raop-discover` (its stdout is the id;
-//!   `owned: true`). Then `avahi-browse -rtp _raop._tcp` (a failure is no
-//!   peers). The state becomes `{moduleId, owned, restoreId, restoreName,
+//!   `owned: true`); the state below is then saved with no peers, so a scan
+//!   that cannot run, or a helper stopped during it, leaves the module to a
+//!   later `stop`. Scan failures include `active` and `owned` so the panel
+//!   can stop the module when its popup closes. If that save fails: `pactl unload-module <id>`, and the
+//!   save's error (then `"; "` and the unload's, if it fails too). Then
+//!   `avahi-browse -rtp _raop._tcp` (a nonzero exit is no peers). The state
+//!   becomes `{moduleId, owned, restoreId, restoreName,
 //!   peers}` plus the remembered `groupModuleId`, `groupName` and
 //!   `selectedNames`; the reply is `{"ok":true,"error":"",…state}`.
 //!   `restoreId`/`restoreName`: the argument, else the remembered value,
@@ -58,8 +75,9 @@
 //!   per lowercased service name, the IPv4 record preferred, first-seen order:
 //!   `{name, hostname, address, port, vendor, model}`.
 //! - `stop`: unless `--skip-restore`, route to `--restore-name` or the
-//!   remembered `restoreName` (see routing); remove our group (below); if
-//!   `owned` and the module is still listed, `pactl unload-module <id>`.
+//!   remembered `restoreName` (see routing); remove our group, then the
+//!   pending groups (both below); if `owned` and the module is still
+//!   listed, `pactl unload-module <id>`.
 //!   Errors are joined with `"; "`; without errors the state file is
 //!   removed. Reply `{"ok", "error", "restoreName"}`, exit 0 or 1.
 //! - `status`: `{"ok":true,"active":<remembered moduleId is listed>,
@@ -67,7 +85,7 @@
 //!   removed (state file deleted). Listing failed: `{"ok":false,
 //!   "active":false,"error":…}` exit 1.
 //! - `select NAME…` routes to one `raop_sink.*` speaker, or to a new
-//!   `pactl load-module module-combine-sink sink_name=foamy_airplay_group_<pid>
+//!   `pactl load-module module-combine-sink sink_name=foamy_airplay_group_<random decimal>
 //!   sinks=<a,b,…> latency_compensate=true
 //!   sink_properties=device.description="AirPlay group"` for several;
 //!   `select --local-name NAME` routes to a local sink (not `raop_sink.*`
@@ -83,9 +101,25 @@
 //!   output, remove the new group and report the failure (as in Python, a
 //!   failing rollback's error, then a failing cleanup's, replaces it; any
 //!   failure rolls back, where Python skipped it for malformed pactl JSON);
-//!   on success remove the
-//!   previous group and save `groupModuleId`/`groupName` (or drop them) and
-//!   `selectedNames`. Reply `{"ok":true,"error":"","selectedNames","target"}`.
+//!   on success save `groupModuleId`/`groupName` (or drop them) and
+//!   `selectedNames`, then remove the previous group (without a new group,
+//!   remove it first, so the state records it until it is unloaded), then
+//!   the pending groups (below). Reply
+//!   `{"ok":true,"error":"","selectedNames","target"}`.
+//!   Once its id is read, a new group is not left behind: when reading the
+//!   previous output, saving the state or removing the previous group fails,
+//!   it is removed again the same way (routing back first once routing
+//!   began; this cleanup can fail too, then the group stays loaded in the
+//!   ownership record until the next select or stop). When removing the previous
+//!   group fails, or a failed save still replaced the file (only syncing its
+//!   directory failed), the previous state is written back so that group
+//!   stays recorded (a failing write's error then replaces the reply's).
+//!   Without a new group, a failed save or removal leaves the new route in
+//!   place, and so does a failed removal of the pending groups after any
+//!   switch: `{"ok":false,"error":"Output changed, but the AirPlay session
+//!   could not be saved."` (the save) or `"Output changed, but an earlier
+//!   AirPlay group could not be removed."` (a removal), `"details":<the
+//!   failure>,"selectedNames","target"}` (the switch that stays) exit 1.
 //! - Routing to a sink: `pactl set-default-sink <sink>`, then up to 20 times
 //!   `pactl get-default-sink` 100 ms apart until it answers the sink (else
 //!   "The selected output did not become the default"), then `pactl -f
@@ -94,6 +128,12 @@
 //! - Removing a group: only when `groupModuleId` is an integer and `pactl
 //!   list modules short` shows it as `module-combine-sink` with
 //!   `sink_name=<groupName>` in its arguments: `pactl unload-module <id>`.
+//! - Before loading a combine sink, the helper records its random 128-bit
+//!   name in the session's sibling `.groups` file (and the previous group
+//!   from an older session). When it gets the module id, it records that too.
+//!   Cleanup lists current combine modules and unloads only exact recorded
+//!   names with matching ids when known. An interrupted load can therefore
+//!   be recovered even if pactl never returned its id.
 //! - Any other failure (a tool missing, a timeout, a pactl error inside a
 //!   step, malformed pactl JSON, a state write): `{"ok":false,"error":
 //!   "AirPlay helper failed: <detail>"}` exit 1. A pactl failure's detail is
@@ -101,7 +141,9 @@
 //!
 //! State: `$FOAMY_AUDIO_AIRPLAY_STATE` (test override; empty = unset), else
 //! `${XDG_RUNTIME_DIR:-/run/user/<uid>}/foamy-audio-airplay.json`, a JSON
-//! object; unreadable, a symlink, over 1 MiB or not an object reads as `{}`.
+//! object. Only a missing record starts empty. An unreadable, unsafe, invalid
+//! or oversized record fails the action before any audio command. Writes also
+//! enforce the 1 MiB limit. A scan accepts up to 256 distinct receivers.
 //! Written atomically (`fs::write_atomic`, mode 0600), missing parents
 //! created.
 //!
@@ -118,17 +160,20 @@
 //!   `conflict` (a DENY/REJECT/LIMIT that applies), `wide` (an ALLOW from
 //!   Anywhere on the ports), `open` (scoped ALLOWs cover every speaker),
 //!   `present` (no speakers, but a rule commented `Foamy Audio AirPlay`),
-//!   `missing`. `legacy`: a `Foamy Audio AirPlay` rule from Anywhere exists.
+//!   `missing`. For active status with comments, match complete comments against
+//!   `pkexec ufw show added`. Report `legacy: true` only for the exact
+//!   unrestricted 1.0 rule.
 //! - `open`: no peers → `{"state":"nopeers",…}` without elevation. Else the
-//!   scope of every peer first, then one `pkexec ufw allow in on <if> proto
-//!   udp from <net> to any port 6001:6002 comment "Foamy Audio AirPlay"` per
-//!   distinct scope, each recorded after it succeeded; reply
+//!   scope of every peer first, then check `pkexec ufw show added` for matching
+//!   configured rules. Refuse a conflicting rule. Before issuing a new allow,
+//!   record its scope and user-specific comment. Add with `ufw allow in on <if> proto
+//!   udp from <net> to any port 6001:6002 comment <tag>`. Reply
 //!   `{"state":"applied","message":"Rules applied. Verify to check.",
 //!   "details":<outputs joined by \n>,"rules":[scopes]}`.
 //! - `remove`: nothing recorded and no `--legacy` → `{"state":"none",…}`.
 //!   Else `pkexec ufw delete allow in on <if> proto udp from <net> to any port
-//!   6001:6002` per recorded scope (dropped from the record after each), then
-//!   with `--legacy` `pkexec ufw delete allow 6001:6002/udp`; `removed`.
+//!   6001:6002 comment <tag>` per recorded scope (dropped after each delete), then
+//!   with `--legacy` delete the unrestricted rule with its original Foamy comment.
 //! - Scope of a peer: `ip -j route get <peer>`; `dev` (before any `@`) must
 //!   match `[A-Za-z0-9_.-]{1,15}` ("No local interface reaches <peer>.").
 //!   With a `gateway`, the peer's own /32 or /128. Without, `ip -j -4|-6 addr
@@ -142,9 +187,15 @@
 //!
 //! Record: `$FOAMY_AUDIO_FIREWALL_STATE` (test override; empty = unset), else
 //! `${XDG_STATE_HOME:-$HOME/.local/state}/foamy-audio/firewall.json`,
-//! `{"rules":[{"interface","network"}]}`; entries with an invalid interface
-//! or a network that is not a strict CIDR are ignored. Written like the
-//! AirPlay state.
+//! `{"rules":[{"interface","network","userTagged":true}]}`; older records without
+//! `userTagged` use the original Foamy comment. A missing record starts empty. Read errors, invalid
+//! JSON, or an invalid interface or network abort before any UFW command.
+//! Written like the AirPlay state. Apply and Remove use the same exclusive
+//! `.lock` file. A writer inherits the empty, read-write lock file on stdin.
+//! pkexec preserves stdin through exec and UFW keeps it open during the write.
+//! A retry waits up to 130 s, including when the original helper has exited.
+//! On timeout the record remains available for retry. The kernel releases the
+//! lock on last close or reboot, independent of process IDs.
 //!
 //! # `microphone-peak`: levels only, samples stay in memory
 //!
@@ -180,6 +231,28 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: foamy-audio-helper airplay|ufw|microphone-peak …";
 
+// These files authorize cleanup of external resources. Check the descriptor
+// that supplies the bytes, so a path swap cannot bypass the ownership check.
+fn read_owned_record(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "expected a regular file owned by this user and writable only by its owner",
+        ));
+    }
+    foamy_helper::io::read_limited(file, limit)
+}
+
 fn main() -> ExitCode {
     foamy_helper::process::exit_on_panic(101);
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -196,5 +269,49 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    pub struct Dir(pub PathBuf);
+
+    impl Dir {
+        fn create(path: PathBuf) -> io::Result<Self> {
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(Self(path))
+        }
+
+        pub fn new() -> Self {
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "foamy-audio-test-{}-{}",
+                std::process::id(),
+                COUNT.fetch_add(1, Ordering::Relaxed)
+            ));
+            Self::create(path).unwrap()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            // A state-write test may have made the directory read-only.
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_colliding_fixture_preserves_existing_files() {
+        let dir = Dir::new();
+        let marker = dir.0.join("existing");
+        std::fs::write(&marker, "keep").unwrap();
+        assert!(Dir::create(dir.0.clone()).is_err());
+        assert!(marker.exists());
     }
 }

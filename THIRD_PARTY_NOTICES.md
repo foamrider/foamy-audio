@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-audio-helper`
 
-- `bin/aarch64/foamy-audio-helper`: sha256 `a6e55a7a54a5abc40dd1b51cdea2536a8d568d0d2c3dea70aede98e18005c3dc`
-- `bin/x86_64/foamy-audio-helper`: sha256 `a6a80cc73d5c013e4b8c0ad496c041429e7f41c0396baca8e0954cab2720b16a`
-- `native/native.pin`: source `a57227770ae32eca2e7dfdbb69c16f8836beaf9138a4c698124e5761c3edb90e`, toolchain 1.99.1
+- `bin/aarch64/foamy-audio-helper`: sha256 `33b38380ab82a1d727ab49acc20e682c5c78130c2ba3805c27d567d8389847d0`
+- `bin/x86_64/foamy-audio-helper`: sha256 `d4b955fa392044d994777b3b06f4079d9ae091c573ae1502a3c1552a64d68fa9`
+- `native/native.pin`: source `899c6a722b4f54d69fd5479d8d37e6aec11b70c247933dba95ad6af6e6090cce`, toolchain 1.99.1
 
 ### Crates linked into `foamy-audio-helper`
 
@@ -36,7 +36,7 @@ First-party crates (not third-party code, listed for completeness):
 | Crate | Version | Source | License | Arches | Notices |
 |---|---|---|---|---|---|
 | foamy-audio-helper | 0.1.0 | `native/` (this plugin) | MIT | both | `LICENSE` |
-| foamy-helper | 0.1.2 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N4](#n4) |
+| foamy-helper | 0.1.3 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N4](#n4) |
 
 ### Toolchain code linked into `foamy-audio-helper`
 
@@ -47,7 +47,7 @@ First-party crates (not third-party code, listed for completeness):
 | `adler2` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries; notices from the crates.io archive, sha256 `320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa`) | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | both | [N21](#n21), [N22](#n22), [N6](#n6) |
 | `cfg-if` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries) | 1.0.4 | MIT OR Apache-2.0 | both | [N1](#n1), [N23](#n23) |
 | `gimli` (a dependency of the standard library) | 0.34.0 | MIT OR Apache-2.0 | both | [N1](#n1), [N24](#n24) |
-| `hashbrown` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries) | 0.17.1 | MIT OR Apache-2.0 | both | [N1](#n1), [N25](#n25) |
+| `hashbrown` (a dependency of the standard library) | 0.17.1 | MIT OR Apache-2.0 | both | [N1](#n1), [N25](#n25) |
 | `libc` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries) | 0.2.189 | MIT OR Apache-2.0 | both | [N5](#n5), [N7](#n7) |
 | `memchr` (a dependency of the standard library; the version (from the toolchain's library/Cargo.lock) is not visible in the binaries; notices from the crates.io archive, sha256 `cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98`) | 2.8.3 | Unlicense OR MIT | both | [N10](#n10), [N11](#n11), [N12](#n12) |
 | `miniz_oxide` (a dependency of the standard library; notices from the crates.io archive, sha256 `b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c`) | 0.9.1 | MIT OR Zlib OR Apache-2.0 | both | [N26](#n26), [N27](#n27), [N28](#n28), [N29](#n29) |
@@ -312,7 +312,7 @@ Copyright 2014 The Rust Project Developers. See the COPYRIGHT
 
 ### N4
 
-Shipped by: foamy-helper 0.1.2 (foamy-kit's LICENSE).
+Shipped by: foamy-helper 0.1.3 (foamy-kit's LICENSE).
 
 ```text
 MIT License

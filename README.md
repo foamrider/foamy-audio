@@ -68,7 +68,12 @@ Open the cog (or press `s`).
   (the speaker's own address if it is routed). The ports stay closed on any
   other network. **Remove** deletes the rules Foamy Audio added, and the
   unrestricted `6001:6002/udp` rule of version 1.0 when Verify found it.
+  When status includes rule comments, Verify reads `ufw show added` to
+  identify each complete comment and confirm any legacy rule. Verify reports
+  an error if the reports disagree or a rule boundary is ambiguous.
   Applied rules are recorded in `$XDG_STATE_HOME/foamy-audio/firewall.json`.
+  If a firewall change is interrupted, Apply and Remove wait for the earlier
+  writer to finish. If the wait times out, retry the action once it finishes.
   Each action asks for administrator authorization through Polkit (Remove
   once per rule). Only `/usr/bin/ufw` is elevated, with arguments the plugin
   builds. It does not enable an inactive firewall, and it covers UFW only, not

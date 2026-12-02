@@ -367,6 +367,13 @@ function streamLabel(node, players, streams) {
     || label) || "Stream"
 }
 
+// A stream's application.icon-name comes from the client: it may only name
+// an icon in the theme. A path or URL could point Qt's shared image loader at
+// a FIFO or other special file, so anything but a plain name is refused.
+function isThemeIconName(value) {
+  return typeof value === "string" && value.length <= 255 && /^[A-Za-z0-9_][A-Za-z0-9._+-]*$/.test(value)
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     isPlaybackStream: isPlaybackStream,
@@ -401,6 +408,7 @@ if (typeof module !== "undefined") {
     mprisLabelsFor: mprisLabelsFor,
     matchingMprisStreamLabel: matchingMprisStreamLabel,
     unmatchedMprisStreamLabel: unmatchedMprisStreamLabel,
-    streamLabel: streamLabel
+    streamLabel: streamLabel,
+    isThemeIconName: isThemeIconName
   }
 }

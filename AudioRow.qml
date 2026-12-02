@@ -121,6 +121,7 @@ FoamyCursorSurface {
     DeviceVolume {
       visible: root.volumeVisible
       Layout.preferredWidth: implicitWidth
+      Layout.fillHeight: true
       available: root.volumeAvailable
       volume: root.volume
       muted: root.muted

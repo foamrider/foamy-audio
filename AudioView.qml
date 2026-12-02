@@ -20,7 +20,6 @@ PanelKeyCatcher {
   required property var audio
 
   readonly property bool editing: audio.editingSettings === true
-  readonly property bool rtl: FoamyI18n.rightToLeft
   readonly property real step: audio.volumeStep || 0.05
 
   property bool outputExpanded: true
@@ -58,8 +57,6 @@ PanelKeyCatcher {
           settingsPage.resetScroll()
           settingsPage.focusBack()
         })
-      else
-        view.forceActiveFocus()
     }
   }
 
@@ -88,6 +85,9 @@ PanelKeyCatcher {
     id: cursor
     count: view.stops.length
   }
+  // The keys moved the cursor last: the rows and buttons draw its accent
+  // border (FoamyCursor.byKeys).
+  readonly property bool cursorByKeys: cursor.byKeys
 
   function hasCursor(key) {
     return cursorKey === key
@@ -153,6 +153,7 @@ PanelKeyCatcher {
     var key = cursorKey
     if (headerStops.indexOf(key) >= 0) {
       cursor.index = Math.max(0, Math.min(headerStops.length - 1, cursor.index + direction))
+      cursor.byKeys = true
     } else if (key === "volume") {
       audio.setOutputVolume(audio.outputVolume + direction * step)
     } else {
@@ -190,26 +191,29 @@ PanelKeyCatcher {
   }
 
   onMoveRequested: function (dx, dy) {
-    if (dy !== 0) {
-      if (!cursor.active)
+    // The first key of either axis puts the cursor on the volume.
+    if (!cursor.active) {
+      if (dx !== 0 || dy !== 0) {
         cursor.index = stops.indexOf("volume")
-      else
-        cursor.move(dy)
-    } else if (dx !== 0) {
-      if (!cursor.active) {
-        cursor.index = stops.indexOf("volume")
-        return
+        cursor.byKeys = true
       }
-      // The header row and every slider mirror in RTL, so visual direction wins.
-      adjust(rtl ? -dx : dx)
+      return
     }
+    if (dy !== 0)
+      cursor.move(dy)
+    else if (dx !== 0)
+      // The host's key catcher already gives dx in reading order in a
+      // mirrored panel, and the header row and every slider mirror with it.
+      adjust(dx)
   }
   onActivateRequested: activateStop()
   onCloseRequested: audio.close()
   onTabRequested: function (direction) {
     audio.switchPanel(direction)
   }
-  onTextKey: function (text) {
+  onTextKey: function (text, modifiers) {
+    if (!cursor.plain(modifiers))
+      return
     var key = String(text).toLowerCase()
     if (key === "s")
       audio.openSettings()
@@ -227,6 +231,7 @@ PanelKeyCatcher {
 
   // The firewall action the buttons last started (its button spins while busy).
   property string firewallPending: ""
+  readonly property string activeFirewallPending: audio.firewallPending || firewallPending
   function firewall(action) {
     if (audio.firewallBusy)
       return
@@ -254,6 +259,7 @@ PanelKeyCatcher {
     title: FoamyI18n.t("Audio")
     meta: view.audio.outputLabel || FoamyI18n.t("No output devices")
     settingsHasCursor: view.hasCursor("settings")
+    cursorByKeys: view.cursorByKeys
     onSettingsClicked: view.audio.openSettings()
     onSettingsHovered: function (hovered) {
       if (hovered)
@@ -265,6 +271,7 @@ PanelKeyCatcher {
         foreground: FoamyPalette.secondaryText
         enabled: view.audio.hasOutput
         hasCursor: view.hasCursor("outputMute")
+        cursorByKeys: view.cursorByKeys
         tooltipText: FoamyI18n.t(view.audio.outputMuted ? "Unmute output" : "Mute output")
         onHoveredChanged: if (hovered)
           view.hover("outputMute")
@@ -272,9 +279,13 @@ PanelKeyCatcher {
       },
       FoamyAction {
         iconName: view.audio.inputMuted ? "mic-off" : "mic"
-        foreground: view.audio.inputMuted ? Commons.Color.urgent : FoamyPalette.secondaryText
+        // Measured on the strongest fill at the band's trailing top corner,
+        // the same at rest and under the cursor: the wash's end colour, the
+        // glow at its peak and the action's hover fill.
+        foreground: view.audio.inputMuted ? FoamyPalette.onSurface(Commons.Color.urgent, Qt.tint(Qt.tint(FoamyPalette.bandFillEnd, FoamyPalette.bandGlow), FoamyPalette.hoverFill)) : FoamyPalette.secondaryText
         enabled: view.audio.hasInput
         hasCursor: view.hasCursor("inputMute")
+        cursorByKeys: view.cursorByKeys
         tooltipText: FoamyI18n.t(view.audio.inputMuted ? "Unmute microphone" : "Mute microphone")
         onHoveredChanged: if (hovered)
           view.hover("inputMute")
@@ -458,6 +469,7 @@ PanelKeyCatcher {
       foreground: FoamyPalette.secondaryText
       enabled: view.audio.hasOutput || view.audio.hasInput
       hasCursor: view.hasCursor("muteAll")
+      cursorByKeys: view.cursorByKeys
       onHoveredChanged: if (hovered)
         view.hover("muteAll")
       onClicked: view.audio.toggleAllMuted()
@@ -502,7 +514,7 @@ PanelKeyCatcher {
           focusable: true
           text: FoamyI18n.t("Verify")
           iconName: "check"
-          busy: view.audio.firewallBusy === true && view.firewallPending === "verify"
+          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "verify"
           actionEnabled: !view.audio.firewallBusy
           tooltipText: FoamyI18n.t("Read the UFW rules")
           onClicked: view.firewall("verify")
@@ -512,7 +524,7 @@ PanelKeyCatcher {
           focusable: true
           kind: "primary"
           text: FoamyI18n.t("Apply")
-          busy: view.audio.firewallBusy === true && view.firewallPending === "open"
+          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "open"
           actionEnabled: !view.audio.firewallBusy
           enabled: view.audio.airplayPeerCount > 0 && view.audio.firewallState !== "open"
           tooltipText: view.audio.airplayPeerCount > 0 ? FoamyI18n.tn("Allow the network of %1 speakers", view.audio.airplayPeerCount) : FoamyI18n.t("No AirPlay speakers found yet.")
@@ -527,7 +539,7 @@ PanelKeyCatcher {
           kind: "destructive"
           text: FoamyI18n.t("Remove")
           iconName: "trash"
-          busy: view.audio.firewallBusy === true && view.firewallPending === "remove"
+          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "remove"
           actionEnabled: !view.audio.firewallBusy
           tooltipText: FoamyI18n.t("Remove the rules Foamy Audio added")
           onClicked: view.firewall("remove")
@@ -540,7 +552,7 @@ PanelKeyCatcher {
         textFormat: Text.PlainText
         horizontalAlignment: Text.AlignLeft
         wrapMode: Text.WordWrap
-        color: ["error", "conflict", "wide"].indexOf(view.audio.firewallState) >= 0 ? Commons.Color.urgent : FoamyPalette.secondaryText
+        color: view.audio.firewallState === "error" ? FoamyPalette.onSurface(FoamyPalette.error) : ["conflict", "wide"].indexOf(view.audio.firewallState) >= 0 ? FoamyPalette.onSurface(Commons.Color.urgent) : FoamyPalette.secondaryText
         font.family: FoamyStyle.fontFamily
         font.pixelSize: FoamyStyle.font.bodySmall
         Accessible.role: view.audio.firewallState === "error" ? Accessible.AlertMessage : Accessible.StaticText
@@ -566,6 +578,7 @@ PanelKeyCatcher {
       label: section.label
       expanded: section.expanded
       hasCursor: view.hasCursor("section:" + section.name)
+      byKeys: view.cursorByKeys
       onHovered: view.hover("section:" + section.name)
       onToggled: view.toggleSection(section.name)
       onHasCursorChanged: if (hasCursor)
@@ -579,7 +592,7 @@ PanelKeyCatcher {
       textFormat: Text.PlainText
       horizontalAlignment: Text.AlignLeft
       wrapMode: Text.WordWrap
-      color: Commons.Color.urgent
+      color: FoamyPalette.onSurface(FoamyPalette.error)
       font.family: FoamyStyle.fontFamily
       font.pixelSize: FoamyStyle.font.bodySmall
       Accessible.role: Accessible.AlertMessage
@@ -624,6 +637,7 @@ PanelKeyCatcher {
     muted: view.audio.nodeMuted(target)
     step: 0.01
     hasCursor: view.hasCursor(key)
+    byKeys: view.cursorByKeys
     onHovered: view.hover(key)
     onHasCursorChanged: if (hasCursor)
       view.keepVisible(device)
