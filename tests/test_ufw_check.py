@@ -838,6 +838,19 @@ else:
         profile = "6001:6002/udp (Studio Audio) on wlan0 ALLOW IN 192.0.2.0/24 (log-all)"
         self.assertEqual(self.verify(status(profile), "192.0.2.39")["state"], "open")
 
+    def test_address_only_denies_and_v6_named_profiles(self):
+        self.fakes.routes({**ON_LINK, "2001:db8::7": {"dst": "2001:db8::7", "dev": "wlan0"}})
+        for peer, scope, target, source in (
+            ("192.0.2.39", "192.0.2.0/24", "192.0.2.1/udp", "Anywhere"),
+            ("2001:db8::7", "2001:db8::/64", "2001:db8::1/udp", "Anywhere (v6)"),
+            ("192.0.2.39", "192.0.2.0/24", "6001:6002/udp (v6)", "Anywhere"),
+        ):
+            with self.subTest(target=target):
+                allow = f"6001:6002/udp on wlan0 ALLOW IN {scope}"
+                deny = f"{target} on wlan0 DENY IN {source} (log)"
+                self.assertEqual(self.verify(status(deny, allow), peer)["state"], "conflict")
+        self.assertEqual(self.verify(status("::1/udp ALLOW IN Anywhere (v6)"), "2001:db8::7")["state"], "missing")
+
     def test_logged_ipv6_wide_rule_does_not_offer_the_unlogged_delete(self):
         text = status("6001:6002/udp (v6) ALLOW IN Anywhere (v6)    (log-all) # Foamy Audio AirPlay")
         listing = HEADER + "\nufw allow log-all 6001:6002/udp comment 'Foamy Audio AirPlay'\n"

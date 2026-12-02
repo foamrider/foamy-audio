@@ -581,7 +581,7 @@ fn covers_ports(destination: &str) -> (u8, String) {
         return (0, interface);
     }
     let value = value.strip_suffix("/udp").unwrap_or(value);
-    if value == "Anywhere" {
+    if value == "Anywhere" || network(value, false).is_some() {
         return (ALL_PORTS, interface);
     }
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
@@ -646,6 +646,11 @@ fn split_rule(rule: &str) -> Option<(&str, &str, &str, &str)> {
 
 /// `(?:Anywhere|[\d:,]+)(?:/udp)?(?: on \S+)?(?: \(v6\))?`, the whole text.
 fn plain_destination(text: &str) -> bool {
+    // An address-only destination covers both ports, but only on that address.
+    let first = text.split_ascii_whitespace().next().unwrap_or("");
+    if network(first.strip_suffix("/udp").unwrap_or(first), false).is_some() {
+        return false;
+    }
     let rest = if let Some(rest) = text.strip_prefix("Anywhere") {
         rest
     } else {
@@ -675,10 +680,13 @@ fn plain_destination(text: &str) -> bool {
 type StatusFields<'a> = (&'a str, &'a str, &'a str, &'a str);
 
 fn legacy_shape((dest, action, direction, source): StatusFields<'_>) -> bool {
-    dest.strip_suffix(" (v6)").unwrap_or(dest) == LEGACY_PORTS
-        && action == "ALLOW"
+    action == "ALLOW"
         && direction == "IN"
-        && matches!(source, "Anywhere" | "Anywhere (v6)")
+        && match source {
+            "Anywhere" => dest == LEGACY_PORTS,
+            "Anywhere (v6)" => dest.strip_suffix(" (v6)") == Some(LEGACY_PORTS),
+            _ => false,
+        }
 }
 
 fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule> {
@@ -686,7 +694,8 @@ fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule
     if direction != "IN" {
         return None;
     }
-    let v6 = destination.contains("(v6)") || source.contains("(v6)");
+    // A destination application profile may itself be named "v6".
+    let v6 = source.contains("(v6)");
     let mut destination = destination.replace(" (v6)", "");
     // In verbose status UFW prints the numeric ports before the application
     // profile in parentheses, followed by the optional interface.
