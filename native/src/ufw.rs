@@ -568,19 +568,19 @@ struct Rule {
 
 /// The ports of PORTS a rule destination covers, and its interface ("" = any).
 fn covers_ports(destination: &str) -> (u8, String) {
-    let value = destination.replace(" (v6)", "");
-    let (mut value, interface) = match value.split_once(" on ") {
-        Some((value, interface)) => (value.to_string(), py::strip(interface).to_string()),
-        None => (value, String::new()),
-    };
+    let (mut value, interface) = destination
+        .split_once(" on ")
+        .map_or((destination, String::new()), |(value, interface)| {
+            (value, py::strip(interface).to_string())
+        });
     // A destination address can precede the port; it still matters for denies.
     if let Some((_, last)) = value.rsplit_once(' ') {
-        value = last.to_string();
+        value = last;
     }
     if value.ends_with("/tcp") {
         return (0, interface);
     }
-    let value = value.strip_suffix("/udp").unwrap_or(&value);
+    let value = value.strip_suffix("/udp").unwrap_or(value);
     if value == "Anywhere" {
         return (ALL_PORTS, interface);
     }
@@ -686,7 +686,15 @@ fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule
     if direction != "IN" {
         return None;
     }
-    let (ports, interface) = covers_ports(destination);
+    let v6 = destination.contains("(v6)") || source.contains("(v6)");
+    let mut destination = destination.replace(" (v6)", "");
+    // In verbose status UFW prints the numeric ports before the application
+    // profile in parentheses, followed by the optional interface.
+    if let Some(start) = destination.find(" (") {
+        let end = start + destination[start..].find(')')?;
+        destination.replace_range(start..=end, "");
+    }
+    let (ports, interface) = covers_ports(&destination);
     if ports == 0 {
         return None;
     }
@@ -697,6 +705,7 @@ fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule
         .unwrap_or(source)
         .replace(" (v6)", "");
     let source_value = py::strip(&source_value);
+    let source_value = source_value.strip_suffix("/udp").unwrap_or(source_value);
     let network = if source_value == "Anywhere" {
         None
     } else {
@@ -707,9 +716,9 @@ fn parse_rule(fields: StatusFields<'_>, comment: &str, tag: &str) -> Option<Rule
         ports,
         interface,
         network,
-        v6: destination.contains("(v6)") || source.contains("(v6)"),
+        v6,
         // A destination address limits which local address is reachable.
-        plain_destination: plain_destination(py::strip(destination)),
+        plain_destination: plain_destination(py::strip(&destination)),
         owned: comment == COMMENT || comment == tag,
         // Only the original unrestricted rule matches the legacy delete command.
         legacy: comment == COMMENT && legacy_shape(fields),
@@ -1393,7 +1402,7 @@ mod tests {
             covers_ports("6001:6002/udp on wlan0"),
             (ALL_PORTS, "wlan0".into())
         );
-        assert_eq!(covers_ports("6002/udp (v6)"), (0b10, "".into()));
+        assert_eq!(covers_ports("6002/udp"), (0b10, "".into()));
         assert_eq!(covers_ports("192.0.2.10 6001/udp"), (0b01, "".into()));
         assert_eq!(covers_ports("6001:6002/tcp"), (0, "".into()));
         assert_eq!(covers_ports("Anywhere"), (ALL_PORTS, "".into()));

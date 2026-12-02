@@ -822,6 +822,22 @@ else:
                 deny = f"6001:6002/udp DENY IN Anywhere    ({flag})"
                 self.assertEqual(self.verify(status(deny, allow), "192.0.2.39")["state"], "conflict")
 
+    def test_protocol_and_application_profile_rows_cover_the_speaker_ports(self):
+        allow = "6001:6002/udp on wlan0 ALLOW IN 192.0.2.0/24"
+        for rule, expected in (
+            ("Anywhere/udp DENY IN Anywhere/udp", "conflict"),
+            ("Anywhere/udp DENY IN 192.0.2.0/24/udp", "conflict"),
+            ("6001:6002/udp (Studio Audio) DENY IN Anywhere", "conflict"),
+            ("6001:6002/udp (Music on LAN) on wlan0 DENY IN Anywhere", "conflict"),
+            ("Anywhere/tcp DENY IN Anywhere/tcp", "open"),
+            ("6001:6002/tcp (Studio Audio) DENY IN Anywhere", "open"),
+            ("6001:6002/udp (Studio Audio) on eth0 DENY IN Anywhere", "open"),
+        ):
+            with self.subTest(rule=rule):
+                self.assertEqual(self.verify(status(rule + " (log)", allow), "192.0.2.39")["state"], expected)
+        profile = "6001:6002/udp (Studio Audio) on wlan0 ALLOW IN 192.0.2.0/24 (log-all)"
+        self.assertEqual(self.verify(status(profile), "192.0.2.39")["state"], "open")
+
     def test_logged_ipv6_wide_rule_does_not_offer_the_unlogged_delete(self):
         text = status("6001:6002/udp (v6) ALLOW IN Anywhere (v6)    (log-all) # Foamy Audio AirPlay")
         listing = HEADER + "\nufw allow log-all 6001:6002/udp comment 'Foamy Audio AirPlay'\n"
