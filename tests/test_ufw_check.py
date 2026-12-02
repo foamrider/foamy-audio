@@ -20,6 +20,7 @@ TAG = "Foamy Audio AirPlay uid 0"
 ALLOW = [PKEXEC, UFW, "allow", *RULE, "comment", TAG]
 ADDED = [PKEXEC, UFW, "show", "added"]
 HEADER = "Added user rules (see 'ufw status' for running firewall):"
+LEGACY_LISTING = HEADER + "\nufw allow 6001:6002/udp comment 'Foamy Audio AirPlay'\n"
 EMPTY = HEADER + "\n(None)\n"
 TAGGED_LAN = {**LAN, "userTagged": True}
 DELETE = [PKEXEC, UFW, "delete", "allow", *RULE, "comment", "Foamy Audio AirPlay"]
@@ -46,6 +47,8 @@ if args == ["show", "added"]:
     print("Added user rules (see 'ufw status' for running firewall):")
     if tag.exists():
         print("ufw allow in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp comment '%s'" % tag.read_text())
+    else:
+        print("(None)")
     sys.exit(0)
 if (base / "hold-first").exists():
     (base / "hold-first").unlink()
@@ -110,8 +113,10 @@ class UfwTest(unittest.TestCase):
         self.assertEqual(self.fakes.calls("ufw-direct"), [])
         return [[PKEXEC, *call["argv"][1:]] for call in calls]
 
-    def verify(self, text, *peers):
+    def verify(self, text, *peers, listing=None):
         self.fakes.queue("pkexec", text)
+        if listing is not None:
+            self.fakes.queue("pkexec", listing)
         args = []
         for peer in peers:
             args += ["--peer", peer]
@@ -399,6 +404,12 @@ os.execv(sys.argv[1], sys.argv[1:])
         self.assertEqual((self.fakes.fake / "rule-tag").read_text(), TAG)
         self.assertEqual(json.loads(self.record.read_text()), {"rules": [TAGGED_LAN]})
 
+    def test_apply_ignores_command_text_inside_another_rules_comment(self):
+        embedded = "ufw deny in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp"
+        self.fakes.queue("pkexec", HEADER + f"\nufw allow 22 comment 'notes\n{embedded}\nend'\n", "Rule added")
+        self.assertEqual(reply(self.ufw("open", "--peer", "192.0.2.39"))["state"], "applied")
+        self.assertEqual(self.pkexec_calls(), [ADDED, ALLOW])
+
     def test_apply_leaves_an_existing_rule_with_another_owner(self):
         spec = "in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp"
         for action, comment in (
@@ -439,6 +450,7 @@ os.execv(sys.argv[1], sys.argv[1:])
 import os, sys
 if sys.argv[2:] == ["show", "added"]:
     print("Added user rules (see 'ufw status' for running firewall):")
+    print("(None)")
 else:
     assert os.read(0, 1) == b""
     os.write(0, b"")
@@ -588,11 +600,35 @@ else:
             "6001:6002/udp              ALLOW IN    Anywhere                   # Foamy Audio AirPlay",
             "6001:6002/udp (v6)         ALLOW IN    Anywhere (v6)              # Foamy Audio AirPlay",
         )
-        result = self.verify(text, "192.0.2.39")
+        result = self.verify(text, "192.0.2.39", listing=LEGACY_LISTING)
         self.assertEqual(result["state"], "wide")
         self.assertEqual(result["message"], "UDP 6001–6002 is open to every network.")
         self.assertTrue(result["legacy"])
-        self.assertEqual(self.verify(text)["state"], "wide")
+        self.assertEqual(self.verify(text, listing=LEGACY_LISTING)["state"], "wide")
+
+    def test_multiline_comment_cannot_authorize_legacy_removal(self):
+        row = "6001:6002/udp    ALLOW IN    Anywhere    # Foamy Audio AirPlay"
+        text = status(row + "\n(living room)")
+        listing = HEADER + "\nufw allow 6001:6002/udp comment 'Foamy Audio AirPlay\n(living room)'\n"
+        result = self.verify(text, listing=listing)
+        self.assertFalse(result["legacy"])
+        self.assertEqual(result["state"], "wide")
+        self.assertEqual(self.pkexec_calls(), [STATUS, ADDED])
+
+        # A real legacy rule can follow an unrelated multiline comment.
+        both_rules = listing + "ufw allow 6001:6002/udp comment 'Foamy Audio AirPlay'\n"
+        result = self.verify(status(row + "\n(living room)", row), listing=both_rules)
+        self.assertTrue(result["legacy"])
+
+    def test_failed_legacy_confirmation_reports_the_listing_error(self):
+        self.fakes.queue(
+            "pkexec",
+            status("6001:6002/udp ALLOW IN Anywhere # Foamy Audio AirPlay"),
+            HEADER + "\nufw allow 22 comment 'unfinished",
+        )
+        result = self.ufw("verify")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unrecognized rule listing", reply(result)["details"])
 
     def test_legacy_removal_requires_the_original_unrestricted_rule(self):
         for destination, action, comment in (
@@ -616,10 +652,10 @@ else:
             "6001:6002/udp              ALLOW IN    Anywhere                   # Foamy Audio AirPlay",
             "6001:6002/udp (v6)         ALLOW IN    Anywhere (v6)              # Foamy Audio AirPlay",
         )
-        result = self.verify(text, "192.0.2.39")
+        result = self.verify(text, "192.0.2.39", listing=LEGACY_LISTING)
         self.assertEqual(result["state"], "wide")
         self.assertTrue(result["legacy"])
-        self.assertEqual(self.verify(text)["state"], "wide")
+        self.assertEqual(self.verify(text, listing=LEGACY_LISTING)["state"], "wide")
         # A wide rule for another interface still exposes the ports there.
         text = status(
             "6001:6002/udp on wlan0      ALLOW IN    192.0.2.0/24", "6001:6002/udp on eth0       ALLOW IN    Anywhere"

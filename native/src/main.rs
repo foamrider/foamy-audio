@@ -160,7 +160,9 @@
 //!   `conflict` (a DENY/REJECT/LIMIT that applies), `wide` (an ALLOW from
 //!   Anywhere on the ports), `open` (scoped ALLOWs cover every speaker),
 //!   `present` (no speakers, but a rule commented `Foamy Audio AirPlay`),
-//!   `missing`. `legacy`: a `Foamy Audio AirPlay` rule from Anywhere exists.
+//!   `missing`. If status suggests the unrestricted 1.0 rule exists, confirm
+//!   its complete command and comment with `pkexec ufw show added` before
+//!   reporting `legacy: true`.
 //! - `open`: no peers → `{"state":"nopeers",…}` without elevation. Else the
 //!   scope of every peer first, then check `pkexec ufw show added` for matching
 //!   configured rules. Refuse a conflicting rule. Before issuing a new allow,

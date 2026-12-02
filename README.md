@@ -68,6 +68,8 @@ Open the cog (or press `s`).
   (the speaker's own address if it is routed). The ports stay closed on any
   other network. **Remove** deletes the rules Foamy Audio added, and the
   unrestricted `6001:6002/udp` rule of version 1.0 when Verify found it.
+  If live status suggests that rule is present, Verify checks its full
+  comment with `ufw show added` before offering legacy removal.
   Applied rules are recorded in `$XDG_STATE_HOME/foamy-audio/firewall.json`.
   If a firewall change is interrupted, Apply and Remove wait for the earlier
   writer to finish. If the wait times out, retry the action once it finishes.

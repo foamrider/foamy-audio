@@ -217,9 +217,9 @@ impl Scope {
 
     // UFW may update an existing rule's action or comment on allow. Inspect
     // the configured rules (including inactive UFW) before requesting a write.
-    fn configured_rule<'a>(&self, listing: &'a str) -> Option<&'a str> {
+    fn configured_rule<'a>(&self, rules: &[&'a str]) -> Option<&'a str> {
         let net = network(&self.network, true)?;
-        listing.lines().find(|line| {
+        rules.iter().copied().find(|line| {
             let spec = line
                 .split_once(" comment '")
                 .map_or(*line, |(spec, _)| spec);
@@ -453,6 +453,38 @@ fn run_ufw(
         });
     }
     Ok(result.stdout)
+}
+
+// UFW quotes comments and application names with single quotes. It rejects
+// apostrophes in those values, so only an unquoted LF ends a configured rule.
+fn configured_rules(listing: &str) -> Result<Vec<&str>, String> {
+    const HEADER: &str = "Added user rules (see 'ufw status' for running firewall):";
+    const ERROR: &str = "UFW returned an unrecognized rule listing.";
+    let (header, body) = listing.split_once('\n').ok_or(ERROR)?;
+    if header != HEADER {
+        return Err(ERROR.into());
+    }
+    let body = body.trim_end_matches('\n');
+    if body == "(None)" {
+        return Ok(Vec::new());
+    }
+    let mut quoted = false;
+    let mut rules = Vec::new();
+    for rule in body.split(|c| {
+        if c == '\'' {
+            quoted = !quoted;
+        }
+        c == '\n' && !quoted
+    }) {
+        if !rule.starts_with("ufw ") {
+            return Err(ERROR.into());
+        }
+        rules.push(rule);
+    }
+    if quoted {
+        return Err(ERROR.into());
+    }
+    Ok(rules)
 }
 
 fn strings(argv: &[String]) -> Vec<&str> {
@@ -693,14 +725,15 @@ fn rule_applies(rule: &Rule, peer: &Peer) -> bool {
     }
 }
 
-pub fn inspect_status(output: &str, peers: &[Peer]) -> Result<Value, String> {
+fn inspect_status(output: &str, peers: &[Peer]) -> Result<Value, String> {
     let details = py::strip(output);
-    if output.contains("Status: inactive") {
+    let header = output.lines().next();
+    if header == Some("Status: inactive") {
         return Ok(
             json!({"state": "inactive", "message": "UFW is inactive.", "details": details, "legacy": false}),
         );
     }
-    if !output.contains("Status: active") {
+    if header != Some("Status: active") {
         return Err("UFW returned an unrecognized status.".into());
     }
     let rules = parse_rules(output);
@@ -769,7 +802,17 @@ pub fn verify(
             interface: scope_for(address, local)?.interface,
         });
     }
-    inspect_status(&run_ufw(ufw, &STATUS_COMMAND, None)?, &checked)
+    let mut status = inspect_status(&run_ufw(ufw, &STATUS_COMMAND, None)?, &checked)?;
+    if status["legacy"] == true {
+        // Status prints raw comments, so a matching line may be only the
+        // first line of a longer comment. Confirm the complete rule.
+        let listing = run_ufw(ufw, &ADDED_COMMAND, None)?;
+        let legacy = format!("ufw allow {LEGACY_PORTS} comment '{COMMENT}'");
+        status["legacy"] = configured_rules(&listing)?
+            .contains(&legacy.as_str())
+            .into();
+    }
+    Ok(status)
 }
 
 pub fn apply(
@@ -795,11 +838,9 @@ pub fn apply(
     let mut details = Vec::new();
     for scope in &scopes {
         let listing = run_ufw(ufw, &ADDED_COMMAND, None)?;
-        if !listing.starts_with("Added user rules (see 'ufw status' for running firewall):") {
-            return Err("UFW returned an unrecognized rule listing.".into());
-        }
+        let rules = configured_rules(&listing)?;
         let previous = recorded.iter_mut().find(|r| r.scope == *scope);
-        if let Some(rule) = scope.configured_rule(&listing) {
+        if let Some(rule) = scope.configured_rule(&rules) {
             if let Some(known) = previous
                 && rule.starts_with("ufw allow ")
                 && rule.ends_with(&format!(" comment '{}'", known.comment()))
