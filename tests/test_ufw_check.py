@@ -14,9 +14,15 @@ from test_airplay_bridge import wait_until, waits_for_lock  # noqa: E402
 
 LAN = {"interface": "wlan0", "network": "192.0.2.0/24"}
 RULE = ["in", "on", "wlan0", "proto", "udp", "from", "192.0.2.0/24", "to", "any", "port", "6001:6002"]
-ALLOW = [PKEXEC, UFW, "allow", *RULE, "comment", "Foamy Audio AirPlay"]
-DELETE = [PKEXEC, UFW, "delete", "allow", *RULE]
-LEGACY_DELETE = [PKEXEC, UFW, "delete", "allow", "6001:6002/udp"]
+# In the test's private user namespace the helper runs as uid 0.
+TAG = "Foamy Audio AirPlay uid 0"
+ALLOW = [PKEXEC, UFW, "allow", *RULE, "comment", TAG]
+ADDED = [PKEXEC, UFW, "show", "added"]
+HEADER = "Added user rules (see 'ufw status' for running firewall):"
+EMPTY = HEADER + "\n(None)\n"
+TAGGED_LAN = {**LAN, "userTagged": True}
+DELETE = [PKEXEC, UFW, "delete", "allow", *RULE, "comment", "Foamy Audio AirPlay"]
+LEGACY_DELETE = [PKEXEC, UFW, "delete", "allow", "6001:6002/udp", "comment", "Foamy Audio AirPlay"]
 STATUS = [PKEXEC, UFW, "status", "verbose"]
 ON_LINK = {
     "192.0.2.39": {"dst": "192.0.2.39", "dev": "wlan0", "prefsrc": "192.0.2.10"},
@@ -79,7 +85,7 @@ class UfwTest(unittest.TestCase):
     # ---- scope -------------------------------------------------------------
 
     def test_on_link_speaker_is_scoped_to_its_subnet_and_interface(self):
-        self.fakes.queue("pkexec", "Rule added\nRule added (v6)\n")
+        self.fakes.queue("pkexec", EMPTY, "Rule added\nRule added (v6)\n")
         result = self.ufw("open", "--peer", "192.0.2.39")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
@@ -97,15 +103,15 @@ class UfwTest(unittest.TestCase):
             [["ip", "-j", "route", "get", "192.0.2.39"], ["ip", "-j", "-4", "addr", "show", "dev", "wlan0"]],
         )
         self.assertEqual({call["lc_all"] for call in ip}, {"C"})
-        self.assertEqual(self.pkexec_calls(), [ALLOW])
+        self.assertEqual(self.pkexec_calls(), [ADDED, ALLOW])
 
     def test_routed_speaker_gets_a_single_address_rule(self):
         self.fakes.routes({"198.51.100.7": {"dst": "198.51.100.7", "gateway": "192.0.2.1", "dev": "wlan0"}})
-        self.fakes.queue("pkexec", "")
+        self.fakes.queue("pkexec", EMPTY, "")
         result = self.ufw("open", "--peer", "198.51.100.7")
         self.assertEqual(reply(result)["rules"], [{"interface": "wlan0", "network": "198.51.100.7/32"}])
         self.assertEqual(self.fakes.argvs("ip"), [["ip", "-j", "route", "get", "198.51.100.7"]])
-        self.assertEqual(self.pkexec_calls()[0][9], "198.51.100.7/32")
+        self.assertEqual(self.pkexec_calls()[-1][9], "198.51.100.7/32")
 
     def test_ipv6_speakers_use_the_v6_family_and_canonical_addresses(self):
         self.fakes.routes(
@@ -121,7 +127,7 @@ class UfwTest(unittest.TestCase):
                 }
             ],
         )
-        self.fakes.queue("pkexec", "")
+        self.fakes.queue("pkexec", EMPTY, "")
         result = self.ufw("open", "--peer", "2001:DB8:0:0::7")
         self.assertEqual(reply(result)["rules"], [{"interface": "eth0", "network": "2001:db8::/64"}])
         self.assertEqual(
@@ -196,21 +202,24 @@ class UfwTest(unittest.TestCase):
     # ---- open and remove ---------------------------------------------------
 
     def test_apply_adds_one_rule_per_network_and_records_it(self):
-        self.fakes.queue("pkexec", "Rule added\n")
+        self.fakes.queue("pkexec", EMPTY, "Rule added\n")
         result = self.ufw("open", "--peer", "192.0.2.39", "--peer", "192.0.2.40", "--peer", "192.0.2.39")
         self.assertEqual(reply(result)["state"], "applied")
-        self.assertEqual(self.pkexec_calls(), [ALLOW])
-        self.assertEqual(json.loads(self.record.read_text()), {"rules": [LAN]})
+        self.assertEqual(self.pkexec_calls(), [ADDED, ALLOW])
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": [TAGGED_LAN]})
         # Applying again does not duplicate the record.
-        self.fakes.queue("pkexec", "Skipping adding existing rule\n")
+        self.fakes.queue(
+            "pkexec",
+            HEADER + f"\nufw allow in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp comment '{TAG}'\n",
+        )
         self.assertEqual(reply(self.ufw("open", "--peer", "192.0.2.39"))["state"], "applied")
-        self.assertEqual(json.loads(self.record.read_text()), {"rules": [LAN]})
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": [TAGGED_LAN]})
 
     def test_apply_records_each_network_once_in_order(self):
         self.fakes.routes({**ON_LINK, "198.51.100.7": {"dst": "198.51.100.7", "gateway": "192.0.2.1", "dev": "wlan0"}})
         self.record.parent.mkdir(parents=True)
         self.record.write_text(json.dumps({"rules": [{"interface": "eth0", "network": "10.0.0.0/8"}]}))
-        self.fakes.queue("pkexec", "a\n", "b\n")
+        self.fakes.queue("pkexec", EMPTY, "a\n", EMPTY, "b\n")
         result = self.ufw("open", "--peer", "198.51.100.7", "--peer", "192.0.2.39")
         routed = {"interface": "wlan0", "network": "198.51.100.7/32"}
         self.assertEqual(
@@ -224,14 +233,14 @@ class UfwTest(unittest.TestCase):
         )
         self.assertEqual(
             json.loads(self.record.read_text()),
-            {"rules": [{"interface": "eth0", "network": "10.0.0.0/8"}, routed, LAN]},
+            {"rules": [{"interface": "eth0", "network": "10.0.0.0/8"}, {**routed, "userTagged": True}, TAGGED_LAN]},
         )
 
     def test_concurrent_apply_preserves_both_recorded_rules(self):
         self.fakes.routes({**ON_LINK, "198.51.100.7": {"dst": "198.51.100.7", "gateway": "192.0.2.1", "dev": "wlan0"}})
-        self.fakes.queue("pkexec", {"hold": "first", "stdout": "Rule added\n"}, "Rule added\n")
+        self.fakes.queue("pkexec", EMPTY, {"hold": "first", "stdout": "Rule added\n"}, EMPTY, "Rule added\n")
         first = self.spawn_ufw("open", "--peer", "192.0.2.39")
-        wait_until(lambda: len(self.fakes.calls("pkexec")) == 1, "first open reaches pkexec")
+        wait_until(lambda: len(self.fakes.calls("pkexec")) == 2, "first open reaches pkexec")
         second = self.spawn_ufw("open", "--peer", "198.51.100.7")
         lock = Path(str(self.record) + ".lock")
         wait_until(
@@ -246,9 +255,40 @@ class UfwTest(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first_out + first_err)
         self.assertEqual(second.returncode, 0, second_out + second_err)
         routed = {"interface": "wlan0", "network": "198.51.100.7/32"}
-        self.assertEqual(json.loads(self.record.read_text()), {"rules": [LAN, routed]})
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": [TAGGED_LAN, {**routed, "userTagged": True}]})
         self.assertTrue(waited, "second open ran before the first released the record lock")
-        self.assertEqual(pkexec_while_held, 1)
+        self.assertEqual(pkexec_while_held, 2)
+
+    def test_failed_intent_write_never_opens_a_port(self):
+        self.record.parent.mkdir(parents=True)
+        self.record.parent.chmod(0o777)
+        self.fakes.queue("pkexec", EMPTY)
+        result = self.ufw("open", "--peer", "192.0.2.39")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(reply(result)["state"], "error")
+        self.assertEqual(self.pkexec_calls(), [ADDED])
+        self.assertFalse(self.record.exists())
+
+    def test_interrupted_allow_can_remove_only_the_tagged_rule(self):
+        self.fakes.queue("pkexec", EMPTY, {"stop_helper": True})
+        result = self.ufw("open", "--peer", "192.0.2.39")
+        self.assertNotEqual(result.returncode, 0)
+        self.fakes.queue("pkexec", "Rule deleted\n")
+        self.assertEqual(reply(self.ufw("remove"))["state"], "removed")
+        self.assertEqual(self.pkexec_calls()[-1], [PKEXEC, UFW, "delete", *ALLOW[2:]])
+
+    def test_apply_leaves_an_existing_rule_with_another_owner(self):
+        spec = "in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp"
+        for action, comment in (
+            ("allow", ""),
+            ("deny", " comment 'office'"),
+            ("allow", " comment 'Foamy Audio AirPlay uid 17'"),
+        ):
+            self.fakes.queue("pkexec", HEADER + f"\nufw {action} {spec}{comment}\n")
+            result = self.ufw("open", "--peer", "192.0.2.39")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(reply(self.ufw("remove"))["state"], "none")
+        self.assertEqual(self.pkexec_calls(), [ADDED] * 3)
 
     def test_apply_without_speakers_asks_for_nothing(self):
         result = self.ufw("open")
@@ -323,7 +363,7 @@ class UfwTest(unittest.TestCase):
             reply(result), {"state": "error", "message": "Could not apply UFW rules.", "details": CANCELLED}
         )
         # No verification follows: one authorization prompt, then the error.
-        self.assertEqual(self.pkexec_calls(), [ALLOW])
+        self.assertEqual(self.pkexec_calls(), [ADDED])
         self.assertFalse(self.record.exists())
 
     def test_ufw_failure_reports_its_output(self):
@@ -338,11 +378,11 @@ class UfwTest(unittest.TestCase):
     def test_record_goes_under_home_without_xdg_state_home(self):
         # Most sessions have no XDG_STATE_HOME (empty counts as unset): the
         # record that Remove later reads must land under ~/.local/state.
-        self.fakes.queue("pkexec", "")
+        self.fakes.queue("pkexec", EMPTY, "")
         result = self.ufw("open", "--peer", "192.0.2.39", env={"XDG_STATE_HOME": ""})
         self.assertEqual(reply(result)["state"], "applied", result.stderr)
         record = self.fakes.home / ".local/state/foamy-audio/firewall.json"
-        self.assertEqual(json.loads(record.read_text()), {"rules": [LAN]})
+        self.assertEqual(json.loads(record.read_text()), {"rules": [TAGGED_LAN]})
         self.assertEqual(record.stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.record.exists())
 

@@ -199,28 +199,85 @@ impl Scope {
         .collect()
     }
 
-    pub fn allow_command(&self) -> Vec<String> {
+    fn allow_command(&self, comment: &str) -> Vec<String> {
         let mut argv = vec![PKEXEC.to_string(), UFW.to_string(), "allow".to_string()];
         argv.extend(self.rule_arguments());
-        argv.extend(["comment".to_string(), COMMENT.to_string()]);
+        argv.extend(["comment".to_string(), comment.to_string()]);
         argv
     }
 
-    pub fn delete_command(&self) -> Vec<String> {
-        let mut argv = vec![
-            PKEXEC.to_string(),
-            UFW.to_string(),
-            "delete".to_string(),
-            "allow".to_string(),
-        ];
-        argv.extend(self.rule_arguments());
+    fn delete_command(&self, comment: &str) -> Vec<String> {
+        let mut argv = self.allow_command(comment);
+        argv.insert(2, "delete".into());
         argv
+    }
+
+    // UFW may update an existing rule's action or comment on allow. Inspect
+    // the configured rules (including inactive UFW) before requesting a write.
+    fn configured_rule<'a>(&self, listing: &'a str) -> Option<&'a str> {
+        let net = network(&self.network, true)?;
+        listing.lines().find(|line| {
+            let spec = line
+                .split_once(" comment '")
+                .map_or(*line, |(spec, _)| spec);
+            let mut words = spec.split_ascii_whitespace();
+            if words.next() != Some("ufw")
+                || !matches!(words.next(), Some("allow" | "deny" | "reject" | "limit"))
+                || words.next() != Some("in")
+                || words.next() != Some("on")
+                || words.next() != Some(self.interface.as_str())
+            {
+                return false;
+            }
+            let mut words = words.peekable();
+            if matches!(words.peek(), Some(&"log" | &"log-all")) {
+                words.next();
+            }
+            if words.peek() == Some(&"from") {
+                words.next();
+                if words.next().and_then(|n| network(n, true)) != Some(net) {
+                    return false;
+                }
+            } else if net.prefix != 0 {
+                return false;
+            }
+            words.eq(["to", "any", "port", PORT_RANGE, "proto", "udp"])
+        })
     }
 }
 
+fn user_comment() -> String {
+    format!("{COMMENT} uid {}", rustix::process::getuid().as_raw())
+}
+
+struct RecordedRule {
+    scope: Scope,
+    // Earlier releases used the same comment for every user's rules.
+    user_tagged: bool,
+}
+
+impl RecordedRule {
+    fn comment(&self) -> String {
+        if self.user_tagged {
+            user_comment()
+        } else {
+            COMMENT.into()
+        }
+    }
+}
+
+const ADDED_COMMAND: [&str; 4] = [PKEXEC, UFW, "show", "added"];
 const STATUS_COMMAND: [&str; 4] = [PKEXEC, UFW, "status", "verbose"];
 /// The unrestricted rule earlier versions added (from anywhere, every interface).
-const LEGACY_DELETE_COMMAND: [&str; 5] = [PKEXEC, UFW, "delete", "allow", "6001:6002/udp"];
+const LEGACY_DELETE_COMMAND: [&str; 7] = [
+    PKEXEC,
+    UFW,
+    "delete",
+    "allow",
+    "6001:6002/udp",
+    "comment",
+    COMMENT,
+];
 
 fn record_path() -> PathBuf {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
@@ -242,7 +299,7 @@ fn valid_scope(rule: &Value) -> Option<Scope> {
     })
 }
 
-fn read_rules(path: &Path) -> Result<Vec<Scope>, String> {
+fn read_rules(path: &Path) -> Result<Vec<RecordedRule>, String> {
     let bytes = match crate::read_owned_record(path, MAX_RECORD) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -255,7 +312,15 @@ fn read_rules(path: &Path) -> Result<Vec<Scope>, String> {
         .and_then(Value::as_array)
         .ok_or_else(invalid)?
         .iter()
-        .map(|rule| valid_scope(rule).ok_or_else(invalid))
+        .map(|rule| {
+            Ok(RecordedRule {
+                scope: valid_scope(rule).ok_or_else(invalid)?,
+                user_tagged: match rule.get("userTagged") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(invalid)?,
+                },
+            })
+        })
         .collect()
 }
 
@@ -300,11 +365,20 @@ fn lock_record_within(path: &Path, timeout: Duration) -> Result<FileLock, String
     }
 }
 
-fn write_rules(path: &Path, rules: &[Scope]) -> Result<(), String> {
+fn write_rules(path: &Path, rules: &[RecordedRule]) -> Result<(), String> {
     ensure_parent(path)?;
-    let payload = json!({"rules": rules.iter().map(Scope::to_json).collect::<Vec<_>>()});
-    foamy_helper::fs::write_atomic(path, payload.to_string().as_bytes(), 0o600)
-        .map_err(|error| error.to_string())
+    let payload = json!({"rules": rules.iter().map(|rule| {
+        let mut entry = rule.scope.to_json();
+        if rule.user_tagged {
+            entry["userTagged"] = true.into();
+        }
+        entry
+    }).collect::<Vec<_>>()});
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_RECORD {
+        return Err("Firewall rule record exceeds the size limit".into());
+    }
+    foamy_helper::fs::write_atomic(path, &bytes, 0o600).map_err(|error| error.to_string())
 }
 
 // ---- tools -----------------------------------------------------------------
@@ -517,6 +591,7 @@ fn plain_destination(text: &str) -> bool {
 
 fn parse_rules(output: &str) -> Vec<Rule> {
     let mut rules = Vec::new();
+    let tag = user_comment();
     for line in py::splitlines(output) {
         let (rule, comment) = line.split_once(" # ").unwrap_or((line, ""));
         let Some((destination, action, direction, source)) = split_rule(py::strip(rule)) else {
@@ -547,7 +622,7 @@ fn parse_rules(output: &str) -> Vec<Rule> {
             v6: destination.contains("(v6)") || source.contains("(v6)"),
             // A destination address limits which local address is reachable.
             plain_destination: plain_destination(py::strip(destination)),
-            owned: py::strip(comment) == COMMENT,
+            owned: py::strip(comment) == COMMENT || py::strip(comment) == tag,
         });
     }
     rules
@@ -671,13 +746,37 @@ pub fn apply(
     let _lock = lock_record(path)?;
     let mut recorded = read_rules(path)?;
     let mut details = Vec::new();
-    // One authorization per network; nearly always a single home subnet.
     for scope in &scopes {
-        details.push(py::strip(&run_ufw(ufw, &strings(&scope.allow_command()))?).to_string());
-        if !recorded.contains(scope) {
-            recorded.push(scope.clone());
+        let listing = run_ufw(ufw, &ADDED_COMMAND)?;
+        if !listing.starts_with("Added user rules (see 'ufw status' for running firewall):") {
+            return Err("UFW returned an unrecognized rule listing.".into());
+        }
+        let previous = recorded.iter().find(|r| r.scope == *scope);
+        let comment = previous.map_or_else(user_comment, RecordedRule::comment);
+        if let Some(rule) = scope.configured_rule(&listing) {
+            if previous.is_some()
+                && rule.starts_with("ufw allow ")
+                && rule.ends_with(&format!(" comment '{comment}'"))
+            {
+                details.push("Skipping adding existing rule".into());
+                continue;
+            }
+            return Err(format!(
+                "An existing UFW rule on {} for {} must be reviewed before applying.",
+                scope.interface, scope.network
+            ));
+        }
+        // A timeout or process exit can lose an allow reply after UFW changed
+        // the firewall. Remove can retry the exact tagged delete either way.
+        if previous.is_none() {
+            recorded.push(RecordedRule {
+                scope: scope.clone(),
+                user_tagged: true,
+            });
             write_rules(path, &recorded)?;
         }
+        details
+            .push(py::strip(&run_ufw(ufw, &strings(&scope.allow_command(&comment)))?).to_string());
     }
     Ok(
         json!({"state": "applied", "message": "Rules applied. Verify to check.", "details": details.join("\n"),
@@ -694,12 +793,17 @@ pub fn remove(legacy: bool, ufw: &mut dyn Runner, path: &Path) -> Result<Value, 
         );
     }
     let mut details = Vec::new();
-    for scope in recorded.clone() {
-        // "Could not delete non-existent rule" exits 0 too: the rule is gone either way.
-        details.push(py::strip(&run_ufw(ufw, &strings(&scope.delete_command()))?).to_string());
-        if let Some(at) = recorded.iter().position(|known| *known == scope) {
-            recorded.remove(at);
-        }
+    while let Some(rule) = recorded.first() {
+        // With a comment UFW matches the owner too. An absent or relabeled
+        // rule is already gone; never retry its delete without the comment.
+        details.push(
+            py::strip(&run_ufw(
+                ufw,
+                &strings(&rule.scope.delete_command(&rule.comment())),
+            )?)
+            .to_string(),
+        );
+        recorded.remove(0);
         write_rules(path, &recorded)?;
     }
     if legacy {
@@ -934,10 +1038,11 @@ mod tests {
         let mut allow = vec!["/usr/bin/pkexec", "/usr/bin/ufw", "allow"];
         allow.extend(rule);
         allow.extend(["comment", "Foamy Audio AirPlay"]);
-        assert_eq!(lan.allow_command(), allow);
+        assert_eq!(lan.allow_command(COMMENT), allow);
         let mut delete = vec!["/usr/bin/pkexec", "/usr/bin/ufw", "delete", "allow"];
         delete.extend(rule);
-        assert_eq!(lan.delete_command(), delete);
+        delete.extend(["comment", COMMENT]);
+        assert_eq!(lan.delete_command(COMMENT), delete);
     }
 
     #[test]

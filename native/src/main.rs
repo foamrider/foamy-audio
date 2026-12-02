@@ -162,15 +162,16 @@
 //!   `present` (no speakers, but a rule commented `Foamy Audio AirPlay`),
 //!   `missing`. `legacy`: a `Foamy Audio AirPlay` rule from Anywhere exists.
 //! - `open`: no peers → `{"state":"nopeers",…}` without elevation. Else the
-//!   scope of every peer first, then one `pkexec ufw allow in on <if> proto
-//!   udp from <net> to any port 6001:6002 comment "Foamy Audio AirPlay"` per
-//!   distinct scope, each recorded after it succeeded; reply
+//!   scope of every peer first, then check `pkexec ufw show added` for matching
+//!   configured rules. Refuse a conflicting rule. Before issuing a new allow,
+//!   record its scope and user-specific comment. Add with `ufw allow in on <if> proto
+//!   udp from <net> to any port 6001:6002 comment <tag>`. Reply
 //!   `{"state":"applied","message":"Rules applied. Verify to check.",
 //!   "details":<outputs joined by \n>,"rules":[scopes]}`.
 //! - `remove`: nothing recorded and no `--legacy` → `{"state":"none",…}`.
 //!   Else `pkexec ufw delete allow in on <if> proto udp from <net> to any port
-//!   6001:6002` per recorded scope (dropped from the record after each), then
-//!   with `--legacy` `pkexec ufw delete allow 6001:6002/udp`; `removed`.
+//!   6001:6002 comment <tag>` per recorded scope (dropped after each delete), then
+//!   with `--legacy` delete the unrestricted rule with its original Foamy comment.
 //! - Scope of a peer: `ip -j route get <peer>`; `dev` (before any `@`) must
 //!   match `[A-Za-z0-9_.-]{1,15}` ("No local interface reaches <peer>.").
 //!   With a `gateway`, the peer's own /32 or /128. Without, `ip -j -4|-6 addr
@@ -184,7 +185,8 @@
 //!
 //! Record: `$FOAMY_AUDIO_FIREWALL_STATE` (test override; empty = unset), else
 //! `${XDG_STATE_HOME:-$HOME/.local/state}/foamy-audio/firewall.json`,
-//! `{"rules":[{"interface","network"}]}`; a missing record starts empty. Read errors, invalid
+//! `{"rules":[{"interface","network","userTagged":true}]}`; older records without
+//! `userTagged` use the original Foamy comment. A missing record starts empty. Read errors, invalid
 //! JSON, or an invalid interface or network abort before any UFW command.
 //! Written like the AirPlay state.
 //!
