@@ -430,6 +430,24 @@ os.execv(sys.argv[1], sys.argv[1:])
                     self.assertEqual(self.pkexec_calls(), [])
                     self.assertEqual(self.record.read_bytes(), data)
 
+    def test_firewall_writer_inherits_a_lock_open_for_writing(self):
+        # Exclusive flock on NFS needs write access. Exercise the inherited
+        # descriptor without changing its contents or requiring an NFS mount.
+        self.fakes.script(
+            self.fakes.pkexec,
+            """#!{python} -I
+import os, sys
+if sys.argv[2:] == ["show", "added"]:
+    print("Added user rules (see 'ufw status' for running firewall):")
+else:
+    assert os.read(0, 1) == b""
+    os.write(0, b"")
+""",
+        )
+        for args in (("open", "--peer", "192.0.2.39"), ("remove",)):
+            result = self.ufw(*args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_invalid_writer_lock_preserves_record_without_authorization(self):
         self.record.parent.mkdir(parents=True)
         original = json.dumps({"rules": [LAN]}).encode()
@@ -583,6 +601,9 @@ os.execv(sys.argv[1], sys.argv[1:])
             ("6001:6002/udp on wlan0", "ALLOW", "Foamy Audio AirPlay"),
             ("6001/udp", "ALLOW", "Foamy Audio AirPlay"),
             ("6001:6002/udp", "DENY", "Foamy Audio AirPlay"),
+            ("6001:6002/udp", "ALLOW", " Foamy Audio AirPlay"),
+            ("6001:6002/udp", "ALLOW", "Foamy Audio AirPlay "),
+            ("6001:6002/udp", "ALLOW", "Foamy Audio AirPlay\vnote"),
         ):
             with self.subTest(destination=destination, action=action, comment=comment):
                 text = status(f"{destination}    {action} IN    Anywhere    # {comment}")

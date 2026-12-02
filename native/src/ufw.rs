@@ -374,10 +374,10 @@ fn lock_record_within(path: &Path, timeout: Duration) -> Result<File, String> {
 }
 
 // Keep the existing flock inode for compatibility with older helpers. pkexec
-// preserves fd 0 through exec; a read-only, empty lock file supplies EOF and
-// keeps this exact open file description alive even after the helper exits.
+// preserves fd 0 through exec. The empty file supplies EOF and keeps the
+// lock alive after helper exit. Exclusive flock on NFS requires write access.
 fn lock_for_writer(path: &Path) -> io::Result<File> {
-    let flags = OFlags::RDONLY
+    let flags = OFlags::RDWR
         | OFlags::CREATE
         | OFlags::NOFOLLOW
         | OFlags::NOCTTY
@@ -634,7 +634,9 @@ fn plain_destination(text: &str) -> bool {
 fn parse_rules(output: &str) -> Vec<Rule> {
     let mut rules = Vec::new();
     let tag = user_comment();
-    for line in py::splitlines(output) {
+    // UFW emits LF-delimited rows. Other whitespace is part of the comment
+    // and matters when UFW matches a delete against the original rule.
+    for line in output.split('\n') {
         let (rule, comment) = line.split_once(" # ").unwrap_or((line, ""));
         let Some((destination, action, direction, source)) = split_rule(py::strip(rule)) else {
             continue;
@@ -656,7 +658,6 @@ fn parse_rules(output: &str) -> Vec<Rule> {
                 None => continue,
             }
         };
-        let comment = py::strip(comment);
         rules.push(Rule {
             action: action.into(),
             ports,

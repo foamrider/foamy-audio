@@ -189,7 +189,7 @@
 //! `userTagged` use the original Foamy comment. A missing record starts empty. Read errors, invalid
 //! JSON, or an invalid interface or network abort before any UFW command.
 //! Written like the AirPlay state. Apply and Remove use the same exclusive
-//! `.lock` file. A writer inherits the empty, read-only lock file on stdin.
+//! `.lock` file. A writer inherits the empty, read-write lock file on stdin.
 //! pkexec preserves stdin through exec and UFW keeps it open during the write.
 //! A retry waits up to 130 s, including when the original helper has exited.
 //! On timeout the record remains available for retry. The kernel releases the
