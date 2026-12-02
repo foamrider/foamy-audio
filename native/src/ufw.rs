@@ -9,24 +9,27 @@
 //! arguments built here.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io;
 use std::net::IpAddr;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use foamy_helper::lock::FileLock;
 use foamy_helper::{Failure, json};
+use rustix::fs::{Mode, OFlags};
 use serde_json::{Map, Value, json};
 
 use crate::py;
-use crate::run::{Runner, System};
+use crate::run::{Runner, System, UfwRunner};
 
 const PORTS: [u16; 2] = [6001, 6002];
 const ALL_PORTS: u8 = 0b11;
 const PORT_RANGE: &str = "6001:6002";
+const LEGACY_PORTS: &str = "6001:6002/udp";
 const COMMENT: &str = "Foamy Audio AirPlay";
 const PKEXEC: &str = "/usr/bin/pkexec";
 const UFW: &str = "/usr/bin/ufw";
@@ -274,7 +277,7 @@ const LEGACY_DELETE_COMMAND: [&str; 7] = [
     UFW,
     "delete",
     "allow",
-    "6001:6002/udp",
+    LEGACY_PORTS,
     "comment",
     COMMENT,
 ];
@@ -347,22 +350,56 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
 /// Serializes `firewall.json` read-modify-write operations across concurrent
 /// helper processes. A blocked `flock` on its own thread wakes as soon as the
 /// holder exits; if `timeout` runs out, that thread stays blocked until exit.
-fn lock_record(path: &Path) -> Result<FileLock, String> {
+fn lock_record(path: &Path) -> Result<File, String> {
     lock_record_within(path, LOCK_WAIT)
 }
 
-fn lock_record_within(path: &Path, timeout: Duration) -> Result<FileLock, String> {
+fn lock_record_within(path: &Path, timeout: Duration) -> Result<File, String> {
     ensure_parent(path)?;
     let lock = lock_path(path);
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || sender.send(FileLock::exclusive(&lock)));
+    thread::Builder::new()
+        .spawn(move || sender.send(lock_for_writer(&lock)))
+        .map_err(|e| e.to_string())?;
     match receiver.recv_timeout(timeout) {
         Ok(locked) => locked.map_err(|error| error.to_string()),
-        Err(_) => Err(format!(
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("UFW lock worker exited without a result".into())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
             "another UFW command did not finish within {} seconds",
             timeout.as_secs()
         )),
     }
+}
+
+// Keep the existing flock inode for compatibility with older helpers. pkexec
+// preserves fd 0 through exec; a read-only, empty lock file supplies EOF and
+// keeps this exact open file description alive even after the helper exits.
+fn lock_for_writer(path: &Path) -> io::Result<File> {
+    let flags = OFlags::RDONLY
+        | OFlags::CREATE
+        | OFlags::NOFOLLOW
+        | OFlags::NOCTTY
+        | OFlags::NONBLOCK
+        | OFlags::CLOEXEC;
+    let file = File::from(rustix::fs::open(path, flags, Mode::from_raw_mode(0o600))?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+        || meta.len() != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Expected an empty lock file owned and writable only by this user: {}",
+                path.display()
+            ),
+        ));
+    }
+    file.lock()?;
+    Ok(file)
 }
 
 fn write_rules(path: &Path, rules: &[RecordedRule]) -> Result<(), String> {
@@ -396,10 +433,14 @@ fn run_local(runner: &mut dyn Runner, argv: &[&str]) -> Result<String, String> {
     Ok(result.stdout)
 }
 
-fn run_ufw(runner: &mut dyn Runner, argv: &[&str]) -> Result<String, String> {
+fn run_ufw(
+    runner: &mut dyn UfwRunner,
+    argv: &[&str],
+    lock: Option<&File>,
+) -> Result<String, String> {
     // Elevate only the system-owned UFW executable, never this helper.
     debug_assert!(argv[0] == PKEXEC && argv[1] == UFW);
-    let result = runner.run(argv)?;
+    let result = runner.run_ufw(argv, lock)?;
     if result.code == 126 || result.code == 127 {
         return Err(CANCELLED.into());
     }
@@ -489,6 +530,7 @@ struct Rule {
     v6: bool,
     plain_destination: bool,
     owned: bool,
+    legacy: bool,
 }
 
 /// The ports of PORTS a rule destination covers, and its interface ("" = any).
@@ -614,6 +656,7 @@ fn parse_rules(output: &str) -> Vec<Rule> {
                 None => continue,
             }
         };
+        let comment = py::strip(comment);
         rules.push(Rule {
             action: action.into(),
             ports,
@@ -622,7 +665,12 @@ fn parse_rules(output: &str) -> Vec<Rule> {
             v6: destination.contains("(v6)") || source.contains("(v6)"),
             // A destination address limits which local address is reachable.
             plain_destination: plain_destination(py::strip(destination)),
-            owned: py::strip(comment) == COMMENT || py::strip(comment) == tag,
+            owned: comment == COMMENT || comment == tag,
+            // Only the original unrestricted rule matches the legacy delete command.
+            legacy: comment == COMMENT
+                && action == "ALLOW"
+                && network.is_none()
+                && destination.strip_suffix(" (v6)").unwrap_or(destination) == LEGACY_PORTS,
         });
     }
     rules
@@ -655,9 +703,7 @@ pub fn inspect_status(output: &str, peers: &[Peer]) -> Result<Value, String> {
         return Err("UFW returned an unrecognized status.".into());
     }
     let rules = parse_rules(output);
-    let legacy = rules
-        .iter()
-        .any(|rule| rule.owned && rule.network.is_none());
+    let legacy = rules.iter().any(|rule| rule.legacy);
     let owned = rules
         .iter()
         .any(|rule| rule.owned && rule.network.is_some());
@@ -713,7 +759,7 @@ pub fn inspect_status(output: &str, peers: &[Peer]) -> Result<Value, String> {
 pub fn verify(
     peers: &[IpAddr],
     local: &mut dyn Runner,
-    ufw: &mut dyn Runner,
+    ufw: &mut dyn UfwRunner,
 ) -> Result<Value, String> {
     let mut checked = Vec::with_capacity(peers.len());
     for &address in peers {
@@ -722,13 +768,13 @@ pub fn verify(
             interface: scope_for(address, local)?.interface,
         });
     }
-    inspect_status(&run_ufw(ufw, &STATUS_COMMAND)?, &checked)
+    inspect_status(&run_ufw(ufw, &STATUS_COMMAND, None)?, &checked)
 }
 
 pub fn apply(
     peers: &[IpAddr],
     local: &mut dyn Runner,
-    ufw: &mut dyn Runner,
+    ufw: &mut dyn UfwRunner,
     path: &Path,
 ) -> Result<Value, String> {
     if peers.is_empty() {
@@ -743,20 +789,19 @@ pub fn apply(
             scopes.push(scope);
         }
     }
-    let _lock = lock_record(path)?;
+    let lock = lock_record(path)?;
     let mut recorded = read_rules(path)?;
     let mut details = Vec::new();
     for scope in &scopes {
-        let listing = run_ufw(ufw, &ADDED_COMMAND)?;
+        let listing = run_ufw(ufw, &ADDED_COMMAND, None)?;
         if !listing.starts_with("Added user rules (see 'ufw status' for running firewall):") {
             return Err("UFW returned an unrecognized rule listing.".into());
         }
-        let previous = recorded.iter().find(|r| r.scope == *scope);
-        let comment = previous.map_or_else(user_comment, RecordedRule::comment);
+        let previous = recorded.iter_mut().find(|r| r.scope == *scope);
         if let Some(rule) = scope.configured_rule(&listing) {
-            if previous.is_some()
+            if let Some(known) = previous
                 && rule.starts_with("ufw allow ")
-                && rule.ends_with(&format!(" comment '{comment}'"))
+                && rule.ends_with(&format!(" comment '{}'", known.comment()))
             {
                 details.push("Skipping adding existing rule".into());
                 continue;
@@ -768,15 +813,30 @@ pub fn apply(
         }
         // A timeout or process exit can lose an allow reply after UFW changed
         // the firewall. Remove can retry the exact tagged delete either way.
-        if previous.is_none() {
-            recorded.push(RecordedRule {
-                scope: scope.clone(),
-                user_tagged: true,
-            });
-            write_rules(path, &recorded)?;
+        // Only an existing legacy rule keeps the shared comment. Every new
+        // allow uses this user's tag, including a recreated legacy scope.
+        match previous {
+            Some(known) if known.user_tagged => {}
+            Some(known) => {
+                known.user_tagged = true;
+                write_rules(path, &recorded)?;
+            }
+            None => {
+                recorded.push(RecordedRule {
+                    scope: scope.clone(),
+                    user_tagged: true,
+                });
+                write_rules(path, &recorded)?;
+            }
         }
-        details
-            .push(py::strip(&run_ufw(ufw, &strings(&scope.allow_command(&comment)))?).to_string());
+        details.push(
+            py::strip(&run_ufw(
+                ufw,
+                &strings(&scope.allow_command(&user_comment())),
+                Some(&lock),
+            )?)
+            .to_string(),
+        );
     }
     Ok(
         json!({"state": "applied", "message": "Rules applied. Verify to check.", "details": details.join("\n"),
@@ -784,8 +844,8 @@ pub fn apply(
     )
 }
 
-pub fn remove(legacy: bool, ufw: &mut dyn Runner, path: &Path) -> Result<Value, String> {
-    let _lock = lock_record(path)?;
+pub fn remove(legacy: bool, ufw: &mut dyn UfwRunner, path: &Path) -> Result<Value, String> {
+    let lock = lock_record(path)?;
     let mut recorded = read_rules(path)?;
     if recorded.is_empty() && !legacy {
         return Ok(
@@ -800,6 +860,7 @@ pub fn remove(legacy: bool, ufw: &mut dyn Runner, path: &Path) -> Result<Value, 
             py::strip(&run_ufw(
                 ufw,
                 &strings(&rule.scope.delete_command(&rule.comment())),
+                Some(&lock),
             )?)
             .to_string(),
         );
@@ -807,7 +868,7 @@ pub fn remove(legacy: bool, ufw: &mut dyn Runner, path: &Path) -> Result<Value, 
         write_rules(path, &recorded)?;
     }
     if legacy {
-        details.push(py::strip(&run_ufw(ufw, &LEGACY_DELETE_COMMAND)?).to_string());
+        details.push(py::strip(&run_ufw(ufw, &LEGACY_DELETE_COMMAND, Some(&lock))?).to_string());
     }
     Ok(json!({"state": "removed", "message": "Rules removed.", "details": details.join("\n")}))
 }
@@ -904,7 +965,6 @@ fn dispatch(parsed: Result<py::Args, py::Usage>) -> (Value, u8) {
         c_locale: true,
     };
     let outcome = match action {
-        // Verification is a separate action so applying asks for authorization once.
         "open" => apply(&peers, &mut local, &mut ufw, &record_path()),
         "remove" => remove(args.flag("--legacy"), &mut ufw, &record_path()),
         _ => verify(&peers, &mut local, &mut ufw),
@@ -1260,18 +1320,18 @@ mod tests {
             let mut ufw = Script::new().fail(code, "");
             // AudioService.qml shows "Authorization cancelled or denied." only for this exact text.
             assert_eq!(
-                run_ufw(&mut ufw, &STATUS_COMMAND).unwrap_err(),
+                run_ufw(&mut ufw, &STATUS_COMMAND, None).unwrap_err(),
                 "Administrator authorization was cancelled or denied."
             );
         }
         let mut ufw = Script::new().fail(1, "");
         assert_eq!(
-            run_ufw(&mut ufw, &STATUS_COMMAND).unwrap_err(),
+            run_ufw(&mut ufw, &STATUS_COMMAND, None).unwrap_err(),
             "UFW failed."
         );
         let mut ufw = Script::new().error("Command '[...]' timed out after 120 seconds");
         assert!(
-            run_ufw(&mut ufw, &STATUS_COMMAND)
+            run_ufw(&mut ufw, &STATUS_COMMAND, None)
                 .unwrap_err()
                 .contains("timed out")
         );
@@ -1306,7 +1366,7 @@ mod tests {
         assert!(remove(true, &mut ufw, &record).is_err());
         assert!(ufw.calls.is_empty() && !record.exists());
         std::fs::remove_file(&lock).unwrap();
-        let held = FileLock::exclusive(&lock).unwrap();
+        let held = foamy_helper::lock::FileLock::exclusive(&lock).unwrap();
         let err = lock_record_within(&record, Duration::from_millis(40)).unwrap_err();
         assert!(err.contains("did not finish"), "{err}");
         drop(held);

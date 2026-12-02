@@ -2,11 +2,12 @@
 //! unit-tested with scripted answers, and the real runner on
 //! `foamy_helper::child::Bounded`.
 
+use std::fs::File;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
-use foamy_helper::child::Bounded;
+use foamy_helper::child::{Bounded, Output};
 
 use crate::py;
 
@@ -40,6 +41,11 @@ pub trait Runner {
     fn run(&mut self, argv: &[&str]) -> Result<Completed, String>;
 }
 
+/// A UFW mutation receives the record lock on standard input.
+pub trait UfwRunner {
+    fn run_ufw(&mut self, argv: &[&str], lock: Option<&File>) -> Result<Completed, String>;
+}
+
 /// The real tools, each within `timeout`, optionally in the C locale.
 pub struct System {
     pub timeout: Duration,
@@ -67,8 +73,8 @@ pub fn os_error(error: &io::Error, program: &str) -> String {
     }
 }
 
-impl Runner for System {
-    fn run(&mut self, argv: &[&str]) -> Result<Completed, String> {
+impl System {
+    fn command(&self, argv: &[&str]) -> Bounded {
         let mut command = Bounded::new(argv[0])
             .args(&argv[1..])
             .timeout(self.timeout)
@@ -76,13 +82,21 @@ impl Runner for System {
         if self.c_locale {
             command = command.env("LC_ALL", "C");
         }
-        let output = command.run().map_err(|error| os_error(&error, argv[0]))?;
+        command
+    }
+
+    fn timeout_error(&self, argv: &[&str]) -> String {
+        format!(
+            "Command '{}' timed out after {} seconds",
+            argv_repr(argv),
+            self.timeout.as_secs()
+        )
+    }
+
+    fn completed(&self, argv: &[&str], output: io::Result<Output>) -> Result<Completed, String> {
+        let output = output.map_err(|error| os_error(&error, argv[0]))?;
         if output.timed_out {
-            return Err(format!(
-                "Command '{}' timed out after {} seconds",
-                argv_repr(argv),
-                self.timeout.as_secs()
-            ));
+            return Err(self.timeout_error(argv));
         }
         if output.overflowed {
             return Err(format!("{} printed more than {MAX_OUTPUT} bytes", argv[0]));
@@ -96,6 +110,35 @@ impl Runner for System {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+}
+
+impl Runner for System {
+    fn run(&mut self, argv: &[&str]) -> Result<Completed, String> {
+        self.completed(argv, self.command(argv).run())
+    }
+}
+
+impl UfwRunner for System {
+    fn run_ufw(&mut self, argv: &[&str], lock: Option<&File>) -> Result<Completed, String> {
+        let mut command = self.command(argv);
+        if let Some(lock) = lock {
+            command = command.stdin_fd(lock.try_clone().map_err(|e| e.to_string())?);
+        }
+        // Bounded kills and reaps on timeout. Once credentials change, that
+        // kill can be denied. The CLI must still return at its deadline;
+        // the surviving writer retains the same lock until it finishes.
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || send.send(command.run()))
+            .map_err(|e| e.to_string())?;
+        match recv.recv_timeout(self.timeout) {
+            Ok(output) => self.completed(argv, output),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(self.timeout_error(argv)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("UFW worker exited without a result".into())
+            }
+        }
     }
 }
 
@@ -176,6 +219,12 @@ pub mod tests {
                     output.stdout = self.expand_group(&output.stdout);
                     output
                 })
+        }
+    }
+
+    impl UfwRunner for Script {
+        fn run_ufw(&mut self, argv: &[&str], _lock: Option<&File>) -> Result<Completed, String> {
+            self.run(argv)
         }
     }
 

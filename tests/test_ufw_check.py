@@ -3,6 +3,7 @@ helper in a private mount namespace in which /usr/bin/pkexec and
 /usr/bin/ufw are fakes, with a fake `ip`; nothing reaches the real firewall
 or Polkit."""
 
+import fcntl
 import json
 from pathlib import Path
 import sys
@@ -28,6 +29,44 @@ ON_LINK = {
     "192.0.2.39": {"dst": "192.0.2.39", "dev": "wlan0", "prefsrc": "192.0.2.10"},
     "192.0.2.40": {"dst": "192.0.2.40", "dev": "wlan0"},
 }
+
+
+# The namespace's fake pkexec execs the fake UFW. Its first write runs in
+# an owned child to model a writer that remains live across launcher exit.
+# All effects are tag strings under the fixture directory.
+PENDING_UFW = """#!{python} -I
+import json, os, sys, time
+from pathlib import Path
+base = Path({here!r})
+tag = base / "rule-tag"
+args = sys.argv[1:]
+with (base / "commands").open("a") as log:
+    print(json.dumps(args), file=log)
+if args == ["show", "added"]:
+    print("Added user rules (see 'ufw status' for running firewall):")
+    if tag.exists():
+        print("ufw allow in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp comment '%s'" % tag.read_text())
+    sys.exit(0)
+if (base / "hold-first").exists():
+    (base / "hold-first").unlink()
+    worker = os.fork()
+    if worker:
+        _, status = os.waitpid(worker, 0)
+        sys.exit(os.waitstatus_to_exitcode(status))
+    (base / "writer-ready").touch()
+    deadline = time.monotonic() + 30
+    while not (base / "release-writer").exists():
+        if time.monotonic() >= deadline:
+            sys.exit(98)
+        time.sleep(0.01)
+if args[0] == "allow":
+    tag.write_text(args[-1])
+elif args[:2] == ["delete", "allow"]:
+    if tag.exists() and tag.read_text() == args[-1]:
+        tag.unlink()
+else:
+    sys.exit(99)
+"""
 
 
 def status(*rules):
@@ -215,6 +254,22 @@ class UfwTest(unittest.TestCase):
         self.assertEqual(reply(self.ufw("open", "--peer", "192.0.2.39"))["state"], "applied")
         self.assertEqual(json.loads(self.record.read_text()), {"rules": [TAGGED_LAN]})
 
+    def test_recreating_an_absent_legacy_rule_uses_the_current_user_tag(self):
+        self.record.parent.mkdir(parents=True)
+        self.record.write_text(json.dumps({"rules": [LAN]}))
+        spec = "ufw allow in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp"
+        self.fakes.queue("pkexec", HEADER + f"\n{spec} comment 'Foamy Audio AirPlay'\n")
+        self.assertEqual(reply(self.ufw("open", "--peer", "192.0.2.39"))["state"], "applied")
+        self.assertEqual(self.pkexec_calls(), [ADDED])
+        self.assertEqual(json.loads(self.record.read_text())["rules"], [LAN])
+
+        self.fakes.queue("pkexec", EMPTY, "Rule added\n", "Rule deleted\n")
+        self.assertEqual(reply(self.ufw("open", "--peer", "192.0.2.39"))["state"], "applied")
+        self.assertEqual(self.pkexec_calls()[-1], ALLOW)
+        self.assertEqual(json.loads(self.record.read_text())["rules"], [TAGGED_LAN])
+        self.assertEqual(reply(self.ufw("remove"))["state"], "removed")
+        self.assertEqual(self.pkexec_calls()[-1], [PKEXEC, UFW, "delete", *ALLOW[2:]])
+
     def test_apply_records_each_network_once_in_order(self):
         self.fakes.routes({**ON_LINK, "198.51.100.7": {"dst": "198.51.100.7", "gateway": "192.0.2.1", "dev": "wlan0"}})
         self.record.parent.mkdir(parents=True)
@@ -277,6 +332,73 @@ class UfwTest(unittest.TestCase):
         self.assertEqual(reply(self.ufw("remove"))["state"], "removed")
         self.assertEqual(self.pkexec_calls()[-1], [PKEXEC, UFW, "delete", *ALLOW[2:]])
 
+    def check_pending_writer(self, first_args, next_args, old_rule=None):
+        fake = self.fakes.fake
+        self.fakes.script(
+            self.fakes.pkexec,
+            """#!{python} -I
+import os, sys
+assert sys.argv[1] == "/usr/bin/ufw"
+os.execv(sys.argv[1], sys.argv[1:])
+""",
+        )
+        self.fakes.script(self.fakes.ufw_trap, PENDING_UFW)
+        if old_rule:
+            self.record.parent.mkdir(parents=True)
+            self.record.write_text(json.dumps({"rules": [old_rule]}))
+            (fake / "rule-tag").write_text(TAG if old_rule.get("userTagged") else DELETE[-1])
+        (fake / "hold-first").touch()
+        first = self.spawn_ufw(*first_args)
+        wait_until((fake / "writer-ready").exists, "the synthetic writer is pending")
+        first.kill()
+        first.wait(timeout=5)
+        commands = fake / "commands"
+        lock_path = Path(str(self.record) + ".lock")
+        try:
+            # An older helper also takes this flock before acting. Probe it
+            # with the launcher gone and the writer definitely still pending.
+            with lock_path.open("rb") as lock:
+                with self.assertRaises(BlockingIOError, msg="writer lost its lock on launcher exit"):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = commands.read_text()
+            second = self.spawn_ufw(*next_args)
+
+            def opened_lock():
+                # /proc/locks can hide a lock after its original owner exits.
+                # The contender still has to open the same inode to wait on it.
+                try:
+                    return second.poll() is not None or any(
+                        fd.samefile(lock_path) for fd in Path(f"/proc/{second.pid}/fd").iterdir()
+                    )
+                except FileNotFoundError:
+                    return False
+
+            wait_until(opened_lock, "retry opens the record lock while the first writer is pending")
+            self.assertEqual(commands.read_text(), before)
+        finally:
+            self.fakes.release("writer")
+        output, errors = second.communicate(timeout=15)
+        self.assertEqual(second.returncode, 0, output + errors)
+        return [[PKEXEC, UFW, *json.loads(line)] for line in commands.read_text().splitlines()]
+
+    def test_remove_waits_for_an_interrupted_allow(self):
+        commands = self.check_pending_writer(("open", "--peer", "192.0.2.39"), ("remove",))
+        self.assertEqual(commands, [ADDED, ALLOW, [PKEXEC, UFW, "delete", *ALLOW[2:]]])
+        self.assertFalse((self.fakes.fake / "rule-tag").exists())
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": []})
+
+    def test_apply_waits_for_an_interrupted_tagged_delete(self):
+        commands = self.check_pending_writer(("remove",), ("open", "--peer", "192.0.2.39"), TAGGED_LAN)
+        self.assertEqual(commands, [[PKEXEC, UFW, "delete", *ALLOW[2:]], ADDED, ALLOW])
+        self.assertEqual((self.fakes.fake / "rule-tag").read_text(), TAG)
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": [TAGGED_LAN]})
+
+    def test_apply_recreates_an_interrupted_legacy_delete_with_the_user_tag(self):
+        commands = self.check_pending_writer(("remove",), ("open", "--peer", "192.0.2.39"), LAN)
+        self.assertEqual(commands, [DELETE, ADDED, ALLOW])
+        self.assertEqual((self.fakes.fake / "rule-tag").read_text(), TAG)
+        self.assertEqual(json.loads(self.record.read_text()), {"rules": [TAGGED_LAN]})
+
     def test_apply_leaves_an_existing_rule_with_another_owner(self):
         spec = "in on wlan0 from 192.0.2.0/24 to any port 6001:6002 proto udp"
         for action, comment in (
@@ -307,6 +429,21 @@ class UfwTest(unittest.TestCase):
                     self.assertEqual(reply(result)["state"], "error")
                     self.assertEqual(self.pkexec_calls(), [])
                     self.assertEqual(self.record.read_bytes(), data)
+
+    def test_invalid_writer_lock_preserves_record_without_authorization(self):
+        self.record.parent.mkdir(parents=True)
+        original = json.dumps({"rules": [LAN]}).encode()
+        self.record.write_bytes(original)
+        lock = Path(str(self.record) + ".lock")
+        for contents, mode in ((b"unexpected input", 0o600), (b"", 0o666)):
+            with self.subTest(contents=contents, mode=mode):
+                lock.write_bytes(contents)
+                lock.chmod(mode)
+                result = self.ufw("remove")
+                self.assertEqual(reply(result)["state"], "error")
+                self.assertEqual(self.pkexec_calls(), [])
+                self.assertEqual(self.record.read_bytes(), original)
+                self.assertEqual(lock.read_bytes(), contents)
 
     def test_rule_record_that_others_can_change_cannot_authorize_removal(self):
         self.record.parent.mkdir(parents=True)
@@ -438,6 +575,18 @@ class UfwTest(unittest.TestCase):
         self.assertEqual(result["message"], "UDP 6001–6002 is open to every network.")
         self.assertTrue(result["legacy"])
         self.assertEqual(self.verify(text)["state"], "wide")
+
+    def test_legacy_removal_requires_the_original_unrestricted_rule(self):
+        for destination, action, comment in (
+            ("6001:6002/udp on wlan0", "ALLOW", TAG),
+            ("6001:6002/udp", "ALLOW", TAG),
+            ("6001:6002/udp on wlan0", "ALLOW", "Foamy Audio AirPlay"),
+            ("6001/udp", "ALLOW", "Foamy Audio AirPlay"),
+            ("6001:6002/udp", "DENY", "Foamy Audio AirPlay"),
+        ):
+            with self.subTest(destination=destination, action=action, comment=comment):
+                text = status(f"{destination}    {action} IN    Anywhere    # {comment}")
+                self.assertFalse(self.verify(text, "192.0.2.39")["legacy"])
 
     def test_wide_rule_is_reported_even_next_to_a_scoped_rule(self):
         # An upgrade that applied the scoped rule but kept the 1.0 rule is still open everywhere.
