@@ -3,6 +3,7 @@ AudioRow 1.0 AudioRow.qml
 AudioSlider 1.0 AudioSlider.qml
 AudioView 1.0 AudioView.qml
 DeviceVolume 1.0 DeviceVolume.qml
+FirewallHelp 1.0 FirewallHelp.qml
 MicrophonePeak 1.0 MicrophonePeak.qml
 Panel 1.0 Panel.qml
 SectionHeader 1.0 SectionHeader.qml

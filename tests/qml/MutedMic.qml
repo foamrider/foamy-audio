@@ -100,16 +100,22 @@ ShellRoot {
     readonly property bool airplayScanning: false
     readonly property bool airplayStopping: false
     readonly property bool airplaySelecting: false
-    readonly property int airplayPeerCount: 0
     readonly property real inputPeak: 0
     readonly property string inputMeterError: ""
     readonly property bool showPercentage: true
     readonly property bool saving: false
     readonly property string settingsError: ""
     readonly property bool settingsRetryable: false
-    readonly property bool firewallBusy: false
-    readonly property string firewallState: ""
-    readonly property string firewallMessage: ""
+    readonly property string firewallHelpState: ""
+    readonly property var firewallHelpCommands: []
+    readonly property string firewallRecordState: "none"
+    readonly property var firewallRecordCommands: []
+    readonly property string firewallRecordPath: ""
+    readonly property bool firewallHelpBusy: false
+    readonly property bool firewallForgetting: false
+    readonly property bool firewallForgetFailed: false
+    readonly property string copiedText: ""
+    readonly property bool copyFailed: false
     function nodeFor(row) {
       return null
     }
@@ -168,7 +174,15 @@ ShellRoot {
     }
     function retrySave() {
     }
-    function firewallAction(a) {
+    function openFirewallHelp() {
+    }
+    function closeFirewallHelp() {
+    }
+    function retryFirewallHelp() {
+    }
+    function forgetFirewallRules() {
+    }
+    function copyText(text) {
     }
   }
 

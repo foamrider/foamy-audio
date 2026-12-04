@@ -44,7 +44,6 @@ Panel {
   readonly property bool airplayScanning: AudioService.airplayScanning
   readonly property bool airplayStopping: AudioService.airplayStopping
   readonly property bool airplaySelecting: AudioService.airplaySelecting
-  readonly property int airplayPeerCount: AudioService.airplayPeers.length
   readonly property real inputPeak: inputPeakMonitor.peak
   readonly property string inputMeterError: inputPeakMonitor.error
 
@@ -277,15 +276,32 @@ Panel {
     prefs.retry()
   }
 
-  // ---- Firewall (Settings → AirPlay firewall) ------------------------------
-  readonly property string firewallState: AudioService.firewallState
-  readonly property string firewallMessage: AudioService.firewallMessage
-  readonly property bool firewallLegacy: AudioService.firewallLegacy
-  readonly property bool firewallBusy: AudioService.firewallBusy
-  readonly property string firewallPending: AudioService.firewallPending
+  // ---- Firewall help (Settings → Troubleshooting) -------------------------
+  readonly property string firewallHelpState: AudioService.firewallHelpState
+  readonly property var firewallHelpCommands: AudioService.firewallHelpCommands
+  readonly property string firewallRecordState: AudioService.firewallRecordState
+  readonly property var firewallRecordCommands: AudioService.firewallRecordCommands
+  readonly property string firewallRecordPath: AudioService.firewallRecordPath
+  readonly property bool firewallHelpBusy: AudioService.firewallHelpBusy
+  readonly property bool firewallForgetting: AudioService.firewallForgetting
+  readonly property bool firewallForgetFailed: AudioService.firewallForgetFailed
+  readonly property string copiedText: AudioService.copiedText
+  readonly property bool copyFailed: AudioService.copyFailed
 
-  function firewallAction(action) {
-    AudioService.firewallAction(action)
+  function openFirewallHelp() {
+    AudioService.openFirewallHelp()
+  }
+  function closeFirewallHelp() {
+    AudioService.closeFirewallHelp()
+  }
+  function retryFirewallHelp() {
+    AudioService.retryFirewallHelp()
+  }
+  function forgetFirewallRules() {
+    AudioService.forgetFirewallRules()
+  }
+  function copyText(text) {
+    AudioService.copyText(text)
   }
 
   // ---- IPC (one handler per shell) ---------------------------------------
@@ -316,7 +332,6 @@ Panel {
         }
       }),
       settingsError: root.settingsError,
-      firewall: root.firewallState,
       microphonePeak: inputPeakMonitor.peak,
       microphoneMeterError: inputPeakMonitor.error,
       platformHints: !!AudioService.platform,

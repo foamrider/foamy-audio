@@ -69,9 +69,9 @@ for (const file of fs.readdirSync(root).filter(f => f.endsWith('.qml'))) {
 assert.ok(calls >= 30, `the QML scan found only ${calls} FoamyI18n calls`);
 
 // The helper's fixed texts reach the popup through FoamyI18n.t: AirPlay
-// errors (pactl's own stderr lines stay untranslated) and the firewall's
-// "error" message, which Panel.qml shows as the helper sent it. A scan that
-// no longer finds a known text means the call shapes changed: fail loudly.
+// errors (pactl's own stderr lines stay untranslated). `firewall-help` sends
+// no text to show; its details go to the log. A scan that no longer finds a
+// known text means the call shapes changed: fail loudly.
 const literal = '"((?:[^"\\\\]|\\\\.)+)"';
 function scanned(label, source, patterns, known) {
   const texts = new Set(patterns.flatMap(pattern => [...source.matchAll(new RegExp(pattern + literal, 'g'))].map(m => m[1])));
@@ -86,15 +86,3 @@ scanned('airplay.rs', rust('airplay.rs'), ['(?:last_line\\(&result, |refuse\\(|f
   'Output changed, but an earlier AirPlay group could not be removed.',
   'Output changed, but the AirPlay session could not be saved.',
 ]);
-const ufw = rust('ufw.rs');
-const errorMessage = ufw.slice(ufw.indexOf('fn error_message'), ufw.indexOf('\n}\n', ufw.indexOf('fn error_message')));
-scanned('ufw.rs error_message', errorMessage, ['=> '], ['Could not apply UFW rules.', 'Could not remove UFW rules.']);
-scanned('ufw.rs', ufw, ['"state": "error", "message": '], ['Could not complete the UFW check.']);
-
-// The firewall texts Settings shows for each state.
-const service = fs.readFileSync(path.join(root, 'AudioService.qml'), 'utf8');
-const messages = service.match(/firewallMessages: \(\{([^}]*)\}\)/);
-assert.ok(messages, 'AudioService.qml firewallMessages not found');
-const values = [...messages[1].matchAll(/: "((?:[^"\\]|\\.)+)"/g)].map(m => m[1]);
-assert.ok(values.length >= 10, `firewallMessages has ${values.length} texts`);
-for (const text of values) assert.ok(Object.hasOwn(en, text), `AudioService.qml firewallMessages: missing catalog entry ${text}`);

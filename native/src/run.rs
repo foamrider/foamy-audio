@@ -1,8 +1,7 @@
-//! Running the system tools: one trait, so the AirPlay and UFW logic can be
-//! unit-tested with scripted answers, and the real runner on
+//! Running the system tools: one trait, so the AirPlay and firewall-help logic
+//! can be unit-tested with scripted answers, and the real runner on
 //! `foamy_helper::child::Bounded`.
 
-use std::fs::File;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
@@ -11,7 +10,7 @@ use foamy_helper::child::{Bounded, Output};
 
 use crate::py;
 
-/// Most a tool may print on one stream (pactl's JSON lists, ufw's rules).
+/// Most a tool may print on one stream (pactl's JSON lists).
 pub const MAX_OUTPUT: usize = 4 << 20;
 
 /// A finished tool: Python's `CompletedProcess` with text output.
@@ -39,11 +38,6 @@ impl Completed {
 /// or printed too much (Python's `OSError` and `SubprocessError`).
 pub trait Runner {
     fn run(&mut self, argv: &[&str]) -> Result<Completed, String>;
-}
-
-/// A UFW mutation receives the record lock on standard input.
-pub trait UfwRunner {
-    fn run_ufw(&mut self, argv: &[&str], lock: Option<&File>) -> Result<Completed, String>;
 }
 
 /// The real tools, each within `timeout`, optionally in the C locale.
@@ -116,29 +110,6 @@ impl System {
 impl Runner for System {
     fn run(&mut self, argv: &[&str]) -> Result<Completed, String> {
         self.completed(argv, self.command(argv).run())
-    }
-}
-
-impl UfwRunner for System {
-    fn run_ufw(&mut self, argv: &[&str], lock: Option<&File>) -> Result<Completed, String> {
-        let mut command = self.command(argv);
-        if let Some(lock) = lock {
-            command = command.stdin_fd(lock.try_clone().map_err(|e| e.to_string())?);
-        }
-        // Bounded kills and reaps on timeout. Once credentials change, that
-        // kill can be denied. The CLI must still return at its deadline;
-        // the surviving writer retains the same lock until it finishes.
-        let (send, recv) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .spawn(move || send.send(command.run()))
-            .map_err(|e| e.to_string())?;
-        match recv.recv_timeout(self.timeout) {
-            Ok(output) => self.completed(argv, output),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(self.timeout_error(argv)),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err("UFW worker exited without a result".into())
-            }
-        }
     }
 }
 
@@ -222,12 +193,6 @@ pub mod tests {
         }
     }
 
-    impl UfwRunner for Script {
-        fn run_ufw(&mut self, argv: &[&str], _lock: Option<&File>) -> Result<Completed, String> {
-            self.run(argv)
-        }
-    }
-
     /// Set in the copy of the test binary that the C-locale test starts.
     const LOCALE_CHILD: &str = "FOAMY_AUDIO_TEST_LOCALE_CHILD";
     /// That copy's starting locale: a real one that is not C, so its tools
@@ -308,8 +273,8 @@ pub mod tests {
         assert!(missing.contains("/nonexistent/tool"), "{missing}");
     }
 
-    /// Up to MAX_OUTPUT on one stream is a whole answer (pactl's JSON lists,
-    /// ufw's rules); one byte more is an error, never a shortened answer.
+    /// Up to MAX_OUTPUT on one stream is a whole answer (pactl's JSON
+    /// lists); one byte more is an error, never a shortened answer.
     #[test]
     fn output_up_to_the_bound_is_whole_and_one_byte_more_is_an_error() {
         let mut runner = System {

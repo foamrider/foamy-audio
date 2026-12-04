@@ -8,7 +8,7 @@ Item {
   id: preview
   required property QtObject bar
   required property Item anchorItem
-  property var previewStates: ["default", "wireless", "empty", "settings", "settings-firewall", "cursor-volume"]
+  property var previewStates: ["default", "wireless", "empty", "settings", "settings-help", "settings-help-earlier", "settings-help-empty", "settings-help-error", "cursor-volume"]
   property string previewState: "default"
   readonly property var popup: previewPopup
 
@@ -62,16 +62,30 @@ Item {
     readonly property bool airplayScanning: airplayScanState === "scanning"
     readonly property bool airplayStopping: false
     readonly property bool airplaySelecting: false
-    readonly property int airplayPeerCount: state === "settings-firewall" ? 2 : 0
     readonly property real inputPeak: 0.55
     readonly property string inputMeterError: ""
     readonly property bool showPercentage: true
     readonly property bool saving: false
     readonly property string settingsError: ""
     readonly property bool settingsRetryable: false
-    readonly property bool firewallBusy: false
-    readonly property string firewallState: state === "settings-firewall" ? "wide" : ""
-    readonly property string firewallMessage: state === "settings-firewall" ? "Ports are open to every network. Remove the rule, then apply to limit it to this network." : ""
+    // Settings → Troubleshooting, opened by openHelp below: a command for
+    // the speakers, the same with recorded rules, no speakers, and a failed
+    // lookup.
+    readonly property bool helpEmpty: state === "settings-help-empty"
+    readonly property bool helpEarlier: state === "settings-help-earlier"
+    readonly property bool helpError: state === "settings-help-error"
+    readonly property string firewallHelpState: helpError ? "error" : helpEmpty ? "nopeers" : "ok"
+    // With a recorded rule for the same network the command has its comment.
+    readonly property string helpCommand: "sudo ufw allow in on wlan0 proto udp from 192.168.1.0/24 to any port 6001:6002 comment 'Foamy Audio AirPlay" + (helpEarlier ? " uid 1000" : "") + "'"
+    readonly property var firewallHelpCommands: helpEmpty || helpError ? [] : [helpCommand]
+    readonly property string firewallRecordState: helpEarlier ? "rules" : "none"
+    readonly property var firewallRecordCommands: helpEarlier ? ["sudo ufw delete allow in on wlan0 proto udp from 192.168.1.0/24 to any port 6001:6002 comment 'Foamy Audio AirPlay uid 1000'", "sudo ufw delete allow in on enp0s13f0u1u4u3 proto udp from 2001:db8:85a3:8d3:1319:8a2e::/96 to any port 6001:6002 comment 'Foamy Audio AirPlay'"] : []
+    readonly property string firewallRecordPath: ""
+    readonly property bool firewallHelpBusy: false
+    readonly property bool firewallForgetting: false
+    readonly property bool firewallForgetFailed: false
+    readonly property string copiedText: helpEarlier ? helpCommand : ""
+    readonly property bool copyFailed: false
     function nodeFor(row) {
       for (var i = 0; row && i < preview.allNodes.length; i++)
         if (preview.allNodes[i].id === row.id)
@@ -130,13 +144,48 @@ Item {
     }
     function retrySave() {
     }
-    function firewallAction(a) {
+    function openFirewallHelp() {
+    }
+    function closeFirewallHelp() {
+    }
+    function retryFirewallHelp() {
+    }
+    function forgetFirewallRules() {
+    }
+    function copyText(text) {
     }
   }
 
-  // The cursor-volume shot puts the panel cursor on the header slider.
+  // The cursor-volume shot puts the panel cursor on the header slider; the
+  // settings-help shots open the troubleshooting entry.
   onPreviewStateChanged: if (previewState === "cursor-volume")
     placeCursor.start()
+  else if (previewState.indexOf("settings-help") === 0)
+    openHelp.start()
+  function named(item, name) {
+    if (!item || item.objectName === name)
+      return item
+    for (let i = 0; i < item.children.length; i++) {
+      const hit = named(item.children[i], name)
+      if (hit)
+        return hit
+    }
+    return null
+  }
+  Timer {
+    id: openHelp
+    interval: 300
+    onTriggered: {
+      var help = preview.named(preview.popup.bodyItem, "audioFirewallHelp")
+      if (!help)
+        return
+      help.expanded = true
+      // Show a focus ring: the row's, the first Copy button's, or Retry's.
+      var button = preview.named(help, preview.previewState === "settings-help-error" ? "audioFirewallRetry" : "audioFirewallCopy")
+      var focused = preview.previewState !== "settings-help-earlier" && preview.previewState !== "settings-help-empty" && button ? button : help.row
+      focused.forceActiveFocus()
+    }
+  }
   Timer {
     id: placeCursor
     interval: 300
