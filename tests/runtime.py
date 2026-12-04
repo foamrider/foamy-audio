@@ -21,7 +21,6 @@ the installed /usr/share/omarchy/shell."""
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -40,7 +39,7 @@ sys.path.insert(0, str(KIT / "preview"))
 sys.path.insert(0, str(PLUGIN / "tests"))
 import harness  # noqa: E402
 import hostenv  # noqa: E402
-from blackbox import CANCELLED
+from blackbox import ELEVATION
 
 
 # Fails like pactl and friends without a server; the AirPlay helper reports
@@ -78,6 +77,36 @@ FAKES = (
     "omarchy-audio-output-set-default",
     "omarchy-audio-input-set-default",
 )
+# The plugin must never run a command that elevates or changes the firewall:
+# each of these names is a fake that only logs its call, and a run fails if
+# one was called (elevated()).
+ELEVATION_FAKE = """#!/bin/sh
+printf '%s\\n' "${0##*/} $*" >> "$FOAMY_OUT/elevation.log"
+exit 1
+"""
+# Copy sends the text to wl-copy on standard input. The fake keeps each copy
+# as one line of copies.log, so no test touches the real clipboard.
+WL_COPY = """#!/bin/sh
+if [ "$#" -ne 0 ]; then echo "arguments: $*" >> "$FOAMY_OUT/copies.log"; exit 1; fi
+text=$(cat)
+printf '%s\\n' "$text" >> "$FOAMY_OUT/copies.log"
+"""
+
+
+def fakebin(**more):
+    """The fake commands of a run: the audio tools, the elevation traps and wl-copy."""
+    return {name: FAKE for name in FAKES} | {name: ELEVATION_FAKE for name in ELEVATION} | {"wl-copy": WL_COPY} | more
+
+
+def elevated(run, copies=()):
+    """Failures for a run that called an elevation command, or copied anything but `copies`."""
+    failures = []
+    calls = lines(run.out / "elevation.log")
+    if calls:
+        failures.append(f"FOAMY FAIL an elevation or firewall command ran: {calls}")
+    if lines(run.out / "copies.log") != list(copies):
+        failures.append(f"FOAMY FAIL copies to the clipboard: {lines(run.out / 'copies.log')}, expected {list(copies)}")
+    return failures
 
 
 def ipc(run, call):
@@ -136,7 +165,7 @@ def run(host, lang):
     # The prefix names the run's temp dir. qs's IPC socket is not under it: the
     # harness keeps the runtime dir and bus sockets in its own short directory
     # (Run.sockets), so a long TMPDIR can't push them past 107 bytes.
-    fakes = {name: FAKE for name in FAKES} | {"omarchy-audio-output-sink": OUTPUT_SINK}
+    fakes = fakebin(**{"omarchy-audio-output-sink": OUTPUT_SINK})
     r = harness.Run(host, shell, plugin=PLUGIN, language=lang, prefix=f"fa-rt-{lang}-", fakebin=fakes)
     # The harness drops Omarchy's bin dirs and $APPDIR, stubs every other
     # omarchy command and points PULSE_SERVER/PIPEWIRE_REMOTE at dead sockets.
@@ -158,7 +187,7 @@ def run(host, lang):
     result = next(
         (line.split("FOAMY RESULT ", 1)[1] for line in log.splitlines() if "FOAMY RESULT" in line), "no result"
     )
-    failures += r.failures()
+    failures += r.failures() + elevated(r)
     calls = lines(r.out / "calls.log")
     # The AirPlay helper ran pactl, and it was the fake.
     if "pactl list modules short" not in calls:
@@ -205,7 +234,7 @@ def run_leftover():
         (PLUGIN / "tests/qml/Leftover.qml").read_text(),
         plugin=None,
         prefix="fa-lo-",
-        fakebin={name: FAKE for name in FAKES},
+        fakebin=fakebin(),
     )
     plugin = hostenv.fake_helper_plugin(PLUGIN, r.base / "plugin-copy", "foamy-audio-helper", LEFTOVER_HELPER)
     (r.root / "plugin").symlink_to(plugin, target_is_directory=True)
@@ -213,7 +242,7 @@ def run_leftover():
     r.run(60)
     calls_log = r.out / "helper.log"
     calls = calls_log.read_text().splitlines() if calls_log.exists() else []
-    failures = r.failures()
+    failures = r.failures() + elevated(r)
     if calls != [
         "airplay status",
         "airplay stop --skip-restore",
@@ -251,17 +280,60 @@ HOLD = """hold() {
 held() { echo "{\\"ok\\":false,\\"error\\":\\"fake helper: $1 was never released\\"}"; exit 1; }"""
 
 
+# tests/qml/Helper.qml picks the answers of the fakes below with lines
+# "<name>:<kind>" in the same file (answer() there): `mode <name>` is the kind
+# of the last such line, read when the fake starts.
+MODE = """mode() { sed -n "s/^$1://p" "$FOAMY_OUT/release" 2>/dev/null | tail -n 1; }"""
+
+
+# wl-copy for the helper scene, by `copy:<kind>`: "fail" exits 1, "hang"
+# never ends, "hold" waits for the gate copy-go; else it keeps the text.
+SCRIPTED_WL_COPY = """#!/bin/sh
+if [ "$#" -ne 0 ]; then echo "arguments: $*" >> "$FOAMY_OUT/copies.log"; exit 1; fi
+MODE
+HOLD
+text=$(cat)
+case "$(mode copy)" in
+  fail) exit 1 ;;
+  hang) exec sleep 30 ;;
+  hold) hold copy-go || exit 1 ;;
+esac
+printf '%s\\n' "$text" >> "$FOAMY_OUT/copies.log"
+"""
+# timeout for the helper scene: the real one, with the deadline of the
+# firewall help (30s) and of a copy (5s) shortened for a fake that hangs.
+# "copy:missing" runs the real timeout on a wl-copy that does not exist.
+SCRIPTED_TIMEOUT = """#!/bin/sh
+MODE
+short() { shift 2; exec /usr/bin/timeout --kill-after=1s 0.3s "$@"; }
+if [ "$2" = 30s ] && [ "$(mode help)" = hang ]; then short "$@"; fi
+if [ "$2" = 5s ]; then
+  case "$(mode copy)" in
+    hang) short "$@" ;;
+    missing) exec /usr/bin/timeout --kill-after=1s 5s /nonexistent/wl-copy ;;
+  esac
+fi
+exec /usr/bin/timeout "$@"
+"""
+
+
 # The helper as a scripted fake for tests/qml/Helper.qml: each call is logged
 # with its arguments joined by "|" (so empty ones show). The first start,
-# the kitchen choice and verify wait for the scene (hold), so the scene can
-# act while they run; the answers cover refusals, replies that are not JSON
-# and a choice that failed after the output changed (its cause in details).
-# The cancel text is the one the helper's black-box tests expect from ufw.rs
-# (CANCELLED in tests/blackbox.py): if the helper's text changes, this scene
-# fails until Panel.qml matches the new text.
+# the kitchen choice and the first firewall help wait for the scene (hold),
+# so the scene can act while they run; the answers cover refusals, replies
+# that are not JSON and a choice that failed after the output changed (its
+# cause in details). `firewall-help` answers by `help:<kind>`: the command
+# with recorded rules (the default), "plain" the command alone, "other" the
+# command of another network, "garbage" no JSON, "nopeers", "invalid" an
+# invalid record, "hang" never, "held" the plain answer after the gate help2,
+# "gone" exit 127 (no helper for this CPU) after the gate help3, "crash" the
+# plain answer with exit 3.
+# `--forget` answers by `forget:<kind>`: "error", "changed", else forgotten.
 HELPER = """#!/bin/sh
 (IFS='|'; printf '%s\\n' "$*") >> "$FOAMY_OUT/helper.log"
 HOLD
+MODE
+none='{"state":"none","path":"RECORD","details":"","revision":"","commands":[]}'
 case "$1 $2" in
   "airplay status") echo '{"ok":true,"active":false,"error":""}' ;;
   "airplay start")
@@ -280,49 +352,139 @@ case "$1 $2" in
       raop_sink.kitchen) hold select || held select; echo '{"ok":true,"error":"","selectedNames":["raop_sink.kitchen"],"target":"raop_sink.kitchen"}' ;;
       *) echo "{\\"ok\\":true,\\"error\\":\\"\\",\\"selectedNames\\":[\\"$name\\"],\\"target\\":\\"$name\\"}" ;;
     esac ;;
-  "ufw verify") hold verify || held verify; echo '{"state":"wide","message":"m","details":"d","legacy":true}' ;;
-  "ufw remove")
-    if [ "$3" = --legacy ]; then echo '{"state":"removed","message":"m","details":"d"}'; else echo 'not json'; fi ;;
-  "ufw open")
-    echo UFW_OPEN_REPLY
-    exit 1 ;;
+  "firewall-help --forget")
+    case "$(mode forget)" in
+      error) echo '{"state":"error","details":"fake helper: cannot remove the record"}'; exit 1 ;;
+      changed) echo '{"state":"changed","details":""}' ;;
+      *) echo '{"state":"forgotten","details":""}' ;;
+    esac ;;
+  "firewall-help --peer")
+    kind=$(mode help)
+    if [ ! -e "$FOAMY_OUT/helped" ]; then : > "$FOAMY_OUT/helped"; hold help || held help; fi
+    case "$kind" in
+      plain) echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}' ;;
+      other) echo '{"state":"ok","details":"","commands":[OTHER],"record":'"$none"'}' ;;
+      garbage) echo oops ;;
+      nopeers) echo '{"state":"nopeers","details":"","commands":[],"record":'"$none"'}' ;;
+      invalid) echo '{"state":"ok","details":"","commands":[ALLOW],"record":{"state":"invalid","path":"RECORD","details":"fake helper: not a record","revision":"","commands":[]}}'; exit 1 ;;
+      hang) exec sleep 30 ;;
+      held) hold help2 || held help2; echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}' ;;
+      gone) hold help3 || held help3; exit 127 ;;
+      crash) echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}'; exit 3 ;;
+      *) echo '{"state":"ok","details":"","commands":[TAGGED],"record":{"state":"rules","path":"RECORD","details":"","revision":"REVISION","commands":[DELETE]}}' ;;
+    esac ;;
   *) echo '{"ok":false,"error":"fake helper: unexpected call"}'; exit 1 ;;
 esac
 """
 # The cause the service must log for that choice (Helper.qml shows only the
 # fixed text).
 CHANGED_CAUSE = "fake helper: the old group is busy"
+# The commands the scene must show and copy, character for character
+# (allowCommand, otherCommand and deleteCommand in Helper.qml).
+LAN = "192.0.2.0/24"
+HALL = "192.0.2.40/32"
+
+
+def rule(network, comment):
+    return f"allow in on wlan0 proto udp from {network} to any port 6001:6002 comment '{comment}'"
+
+
+ALLOW = "sudo ufw " + rule(LAN, "Foamy Audio AirPlay")
+# Next to the recorded rule (DELETE) the allow command has that rule's comment.
+TAGGED = "sudo ufw " + rule(LAN, "Foamy Audio AirPlay uid 1000")
+OTHER = "sudo ufw " + rule(HALL, "Foamy Audio AirPlay")
+DELETE = "sudo ufw delete " + rule(LAN, "Foamy Audio AirPlay uid 1000")
+REVISION = "2a-00ff"
+
+
+def scope(network, command):
+    """The command as one entry of the helper's reply, inside the fake's single quotes."""
+    entry = json.dumps({"interface": "wlan0", "network": network, "command": command})
+    return entry.replace("'", "'\\''")
+
+
 HELPER = (
     HELPER.replace("HOLD", HOLD, 1)
-    .replace(
-        "UFW_OPEN_REPLY",
-        shlex.quote(json.dumps({"state": "error", "message": "Could not apply UFW rules.", "details": CANCELLED})),
-    )
+    .replace("MODE", MODE, 1)
+    .replace("ALLOW", scope(LAN, ALLOW))
+    .replace("TAGGED", scope(LAN, TAGGED))
+    .replace("OTHER", scope(HALL, OTHER))
+    .replace("DELETE", scope(LAN, DELETE))
+    .replace("REVISION", REVISION)
+    .replace("RECORD", "/fake/state/foamy-audio/firewall.json")
     .replace("CHANGED_CAUSE", CHANGED_CAUSE)
 )
+SCRIPTED_WL_COPY = SCRIPTED_WL_COPY.replace("HOLD", HOLD, 1).replace("MODE", MODE, 1)
+SCRIPTED_TIMEOUT = SCRIPTED_TIMEOUT.replace("MODE", MODE, 1)
 START = "airplay|start|--restore-id||--restore-name|"
 STOP = "airplay|stop|--skip-restore"
 PEERS = "--peer|192.0.2.39|--peer|192.0.2.40"
-# Without the startup `airplay|status`. A second select or firewall action
-# sent while one runs must not show up. The last stop is the one the service
+HELP = "firewall-help|" + PEERS
+FORGET = "firewall-help|--forget|--revision|" + REVISION
+# Without the startup `airplay|status`. A second select sent while one runs
+# must not show up, and the firewall help runs only for an opened entry. The last stop is the one the service
 # sends when the scene removes its only panel.
 HELPER_CALLS = [
     START,
     STOP,
     START,
     "airplay|select|--|raop_sink.kitchen",
-    "ufw|verify|" + PEERS,
-    "ufw|remove|--legacy",
-    "ufw|remove",
-    "ufw|open|" + PEERS,
+    # The first lookup; one for the speaker that was left; all speakers again.
+    HELP,
+    "firewall-help|--peer|192.0.2.40",
+    HELP,
+    # Reopened after Esc on a Copy, and after Esc on Forget.
+    HELP,
+    HELP,
+    # Forget fails, the entry is reopened, the record changed, Forget works:
+    # each Forget is followed by a lookup of what the record holds then.
+    FORGET,
+    HELP,
+    HELP,
+    FORGET,
+    HELP,
+    # Not JSON after rules showed, then the rules again.
+    HELP,
+    HELP,
+    # Forget fails and the lookup after it finds no list; the rules again.
+    FORGET,
+    HELP,
+    HELP,
+    FORGET,
+    HELP,
+    # Not JSON, the same reopened after Esc on Retry, Retry, an invalid
+    # record, a lookup that never answers, a helper that crashed.
+    HELP,
+    HELP,
+    HELP,
+    HELP,
+    HELP,
+    HELP,
+    # A lookup that ends with exit 127 after the speakers changed: the one
+    # for the speaker that was left runs, then one for all speakers.
+    HELP,
+    "firewall-help|--peer|192.0.2.39",
+    HELP,
+    # The held lookup: the one waiting behind it never starts once the entry
+    # is closed. Then the entry opened a last time.
+    HELP,
+    HELP,
     "airplay|select|--|raop_sink.gone",
     "airplay|select|--local-name|alsa_output.usb",
     "airplay|select|--|raop_sink.garbage",
     "airplay|select|--|raop_sink.half",
     STOP,
     START,
+    # The entry open in the panel that goes away.
+    HELP,
     STOP,
 ]
+
+
+# What the scene's Copy presses put on the fake clipboard: the command; then
+# of three overlapping requests the first (it ran already) and the last.
+# The copies that fail leave nothing.
+HELPER_COPIES = [TAGGED, TAGGED, DELETE]
 
 
 DIM_RED = KIT / "tests/fixtures/themes/dim-red.toml"
@@ -341,10 +503,10 @@ def run_muted_mic(theme):
         plugin=PLUGIN,
         theme=theme,
         prefix=f"fa-mm-{theme.stem}-",
-        fakebin={name: FAKE for name in FAKES},
+        fakebin=fakebin(),
     )
     r.run(60)
-    failures = r.failures()
+    failures = r.failures() + elevated(r)
     if r.host_commands():
         failures.append(f"FOAMY FAIL host commands ran without a fake: {r.host_commands()}")
     result = next(
@@ -365,13 +527,12 @@ def run_helper(mode):
         "4.5",
         (PLUGIN / "tests/qml/Helper.qml").read_text(),
         plugin=None,
-        # The error texts (no helper) and the wide-rule warning (helper) are
-        # checked in a dark theme with a dim red (2.70:1 on the popup), where
-        # they must lighten to read.
+        # The error texts are checked in a dark theme with a dim red (2.70:1
+        # on the popup), where they must lighten to read.
         theme=DIM_RED,
         language="no",
         prefix=f"fa-hp-{mode}-",
-        fakebin={name: FAKE for name in FAKES},
+        fakebin=fakebin(**{"wl-copy": SCRIPTED_WL_COPY, "timeout": SCRIPTED_TIMEOUT}),
     )
     plugin = hostenv.fake_helper_plugin(PLUGIN, r.base / "plugin-copy", "foamy-audio-helper", HELPER)
     if mode == "nohelper":
@@ -379,7 +540,7 @@ def run_helper(mode):
     (r.root / "plugin").symlink_to(plugin, target_is_directory=True)
     r.env.update(FOAMY_MODE=mode, FOAMY_FAKE_ERROR=FAKE_ERROR)
     r.run(60)
-    failures = r.failures()
+    failures = r.failures() + elevated(r, HELPER_COPIES if mode == "helper" else [])
     log = r.out / "helper.log"
     expected = HELPER_CALLS if mode == "helper" else []
     # The stop after the panel is gone runs detached: it can land after qs quit.
@@ -425,7 +586,7 @@ esac
 """
     # A valid unavailable sink followed by excess data must never be
     # published as a complete availability snapshot.
-    fakes = {name: FAKE for name in FAKES}
+    fakes = fakebin()
     fakes["omarchy-audio-sink-availability"] = "#!/bin/sh\nprintf 'speaker\\t0\\n%131072s' ''\n"
     if mode == "timeout":
         # Shorten only the discovery deadline; use the real timeout process.
@@ -443,7 +604,7 @@ esac
             (stub / name).symlink_to(shutil.which(name))
         r.env["PATH"] = f"{stub}:{r.base / 'host-bin'}"
     r.run(20)
-    errors = r.failures() + r.host_commands()
+    errors = r.failures() + r.host_commands() + elevated(r)
     if mode == "nonzero" and r.log.count("availability reply exceeded 65536 bytes") < 2:
         errors.append("sink or source availability overflow went unreported")
     ok = r.ok and not errors

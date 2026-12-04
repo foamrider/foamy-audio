@@ -1,5 +1,5 @@
 //! The bits of Python's string and JSON semantics the old helpers relied on,
-//! so parsing pactl, avahi, ip and ufw output gives the same answers, and a
+//! so parsing pactl, avahi and ip output gives the same answers, and a
 //! small argv parser shaped like their argparse use.
 
 use std::ffi::OsString;

@@ -25,6 +25,7 @@ dependencies = [
  "foamy-helper",
  "libc",
  "rustix",
+ "serde",
  "serde_json",
 ]
 
