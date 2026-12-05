@@ -1,7 +1,7 @@
 """Black-box harness: the tests run Foamy Audio's helpers as processes.
 
 FOAMY_HELPER is the native helper's argv prefix as a JSON list; the tool
-(`airplay`, `ufw`, `microphone-peak`) and its arguments follow it, e.g. the
+(`airplay`, `firewall-help`, `microphone-peak`) and its arguments follow it, e.g. the
 aarch64 build through qemu binfmt:
 
   FOAMY_HELPER='["bin/aarch64/foamy-audio-helper"]' python3 -I -m unittest discover -s tests -p 'test_*.py'
@@ -15,15 +15,20 @@ microphone) are out of reach; PULSE_SERVER and PIPEWIRE_REMOTE point nowhere
 for good measure. Each fake logs its argv (and LC_ALL) to calls.jsonl and
 answers from a per-tool queue in queue.json.
 
-The helpers also use absolute paths that no environment variable overrides:
-`/usr/bin/pkexec /usr/bin/ufw` and the RAOP module file
+The helper also uses an absolute path that no environment variable
+overrides: the RAOP module file
 `/usr/lib/pipewire-0.3/libpipewire-module-raop-discover.so`. Tests that can
-reach them run the helper in a private user and mount namespace
-(`unshare --user --map-root-user --mount`) in which fakes are bind-mounted
-over exactly those paths; the namespace script checks that each bind took
-effect before it execs the helper, so the real pkexec and ufw are never run.
-Without unprivileged user namespaces those tests are skipped, never run
-against the real paths.
+reach it run the helper in a private user and mount namespace
+(`unshare --user --map-root-user --mount`) in which a fake is bind-mounted
+over exactly that path; the namespace script checks that each bind took
+effect before it execs the helper. Without unprivileged user namespaces
+those tests are skipped, never run against the real paths.
+
+The helper must never run a command that elevates or that reads or changes
+the firewall. `Fakes.trap_elevation()` puts a trap for each such tool
+(ELEVATION) on PATH and, in the same kind of namespace, over the tool's
+absolute paths; a trap only logs its call, so `Fakes.trapped()` lists
+every attempt.
 """
 
 import json
@@ -38,13 +43,10 @@ import tempfile
 import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1]
-PKEXEC = "/usr/bin/pkexec"
-UFW = "/usr/bin/ufw"
 RAOP_DIR = "/usr/lib/pipewire-0.3"
 RAOP_MODULE = "libpipewire-module-raop-discover.so"
-# The helper's text for a cancelled or denied pkexec. Panel.qml matches it
-# exactly, so tests/runtime.py's fake helper sends this same text.
-CANCELLED = "Administrator authorization was cancelled or denied."
+# Tools that elevate, or that read or change the firewall.
+ELEVATION = ("pkexec", "sudo", "su", "doas", "run0", "ufw", "nft", "iptables", "ip6tables", "firewall-cmd")
 
 
 def _prefix():
@@ -151,7 +153,8 @@ sys.exit(response.get("code", 0))
 """
 
 # `ip -j route get <peer>` answers from routes.json (a missing peer is
-# unreachable), `ip -j -4|-6 addr show dev <if>` with addresses.json.
+# unreachable; a route {"fail": text} fails with that text on stderr),
+# `ip -j -4|-6 addr show dev <if>` with addresses.json.
 IP = """#!{python} -I
 import json, os, sys
 here = {here!r}
@@ -164,16 +167,20 @@ if args[:3] == ["-j", "route", "get"]:
     if args[-1] not in routes:
         print("RTNETLINK answers: Network is unreachable", file=sys.stderr)
         sys.exit(2)
+    if "fail" in routes[args[-1]]:
+        print(routes[args[-1]]["fail"], file=sys.stderr)
+        sys.exit(2)
     print(json.dumps([routes[args[-1]]]))
 else:
     print(open(os.path.join(here, "addresses.json")).read())
 """
 
-# Stands in for /usr/bin/ufw: the fake pkexec never runs it, so a call is a bug.
-UFW_TRAP = """#!{python} -I
+# Stands in for a tool of ELEVATION: any call is a bug, and is only logged.
+TRAP = """#!{python} -I
 import json, os, sys
 with open(os.path.join({here!r}, "calls.jsonl"), "a") as log:
-    log.write(json.dumps({{"argv": ["ufw-direct", *sys.argv[1:]], "path": sys.argv[0], "lc_all": None}}) + "\\n")
+    log.write(json.dumps({{"argv": ["trap:" + os.path.basename(sys.argv[0]), *sys.argv[1:]],
+                           "path": sys.argv[0], "lc_all": None}}) + "\\n")
 sys.exit(98)
 """
 
@@ -202,8 +209,6 @@ class Fakes:
         for tool in tools:
             self.script(self.bin / tool, QUEUED)
         self.script(self.bin / "ip", IP)
-        self.pkexec = self.script(self.fake / "pkexec", QUEUED)
-        self.ufw_trap = self.script(self.fake / "ufw", UFW_TRAP)
         self.binds = []
         self.env = {
             "PATH": str(self.bin),
@@ -251,9 +256,23 @@ class Fakes:
     def argvs(self, tool=None):
         return [row["argv"] for row in self.calls(tool)]
 
-    def bind_ufw(self):
-        """pkexec and ufw at their absolute paths become the fakes."""
-        self.binds += [(self.pkexec, PKEXEC), (self.ufw_trap, UFW)]
+    def trap_elevation(self):
+        """Every tool of ELEVATION becomes a trap, on PATH and at its absolute paths."""
+        targets = set()
+        for name in ELEVATION:
+            self.script(self.bin / name, TRAP)
+            for directory in ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin"):
+                if os.path.exists(f"{directory}/{name}"):
+                    targets.add(os.path.realpath(f"{directory}/{name}"))
+        # One trap file per target: its name in the log is the tool's.
+        for target in sorted(targets):
+            trap = self.fake / "traps" / target.strip("/").replace("/", "-") / os.path.basename(target)
+            trap.parent.mkdir(parents=True)
+            self.binds.append((self.script(trap, TRAP), target))
+
+    def trapped(self):
+        """The calls that reached a trap."""
+        return [argv for argv in self.argvs() if argv[0].startswith("trap:")]
 
     def bind_raop(self, installed):
         """The RAOP module directory: a fake module file, or none at all."""
@@ -264,7 +283,10 @@ class Fakes:
         self.binds.append((directory, RAOP_DIR))
 
     def _argv(self, tool, *args):
-        argv = helper(tool) + list(args)
+        return self._in_world(helper(tool) + list(args))
+
+    def _in_world(self, argv):
+        """`argv` as the helper is started: in the namespace with the binds, if any."""
         if self.binds:
             steps = [
                 f"/usr/bin/mount --bind {shlex.quote(str(source))} {shlex.quote(target)}"
@@ -299,6 +321,12 @@ class Fakes:
             stderr=subprocess.PIPE,
             text=True,
             cwd=self.root,
+        )
+
+    def run_command(self, *argv, timeout=60):
+        """Runs any command the way run() starts the helper (same PATH and binds)."""
+        return subprocess.run(
+            self._in_world(list(argv)), env=self.env, capture_output=True, text=True, timeout=timeout, cwd=self.root
         )
 
     def release(self, gate):

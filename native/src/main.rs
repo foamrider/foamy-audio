@@ -1,5 +1,5 @@
 //! `foamy-audio-helper`: Foamy Audio's native helper, one binary with three
-//! tools. It replaces `airplay_bridge.py`, `ufw_check.py` and
+//! tools. `airplay` and `microphone-peak` replace `airplay_bridge.py` and
 //! `microphone_peak.py` with the same contracts:
 //!
 //! ```text
@@ -7,7 +7,7 @@
 //! foamy-audio-helper airplay stop [--restore-id ID] [--restore-name NAME] [--skip-restore]
 //! foamy-audio-helper airplay status
 //! foamy-audio-helper airplay select [NAME…] [--local-name NAME]
-//! foamy-audio-helper ufw verify|open|remove [--peer ADDRESS]… [--legacy]
+//! foamy-audio-helper firewall-help [--peer ADDRESS]… | --forget --revision REVISION
 //! foamy-audio-helper microphone-peak TARGET CHANNELS [--passive]
 //! ```
 //!
@@ -18,8 +18,8 @@
 //! error below. As an option's value or after `--` it is a value like any
 //! other. Anything else
 //! that starts with `-`, a missing or extra argument
-//! or a non-UTF-8 argument is a usage error, exit 2: `airplay` and `ufw` then
-//! still print their JSON error reply (see below), `microphone-peak` prints
+//! or a non-UTF-8 argument is a usage error, exit 2: `airplay` and
+//! `firewall-help` then still print their JSON error reply (see below), `microphone-peak` prints
 //! usage on stderr. (Python's argparse printed usage on stderr and nothing on
 //! stdout, and accepted abbreviated option names.) An unknown tool prints
 //! usage on stderr, exit 2.
@@ -27,7 +27,7 @@
 //! Every child runs with a deadline (`child::Bounded`: its own process
 //! group, killed with it on the deadline, `PR_SET_PDEATHSIG`, standard input
 //! `/dev/null`, at most 4 MiB per output stream) and the same argv as the
-//! Python helpers; PATH lookup for every tool but pkexec/ufw.
+//! Python helpers; PATH lookup for every tool.
 //!
 //! # `airplay`: PipeWire AirPlay (RAOP) discovery and routing
 //!
@@ -147,55 +147,95 @@
 //! Written atomically (`fs::write_atomic`, mode 0600), missing parents
 //! created.
 //!
-//! # `ufw`: UFW rules for UDP 6001–6002 scoped to the speakers' network
+//! # `firewall-help`: the UFW commands for UDP 6001–6002, as text
 //!
-//! Only `/usr/bin/pkexec /usr/bin/ufw` is ever elevated, always with argv
-//! built here, `LC_ALL=C`, 120 s. `ip` runs with `LC_ALL=C`, 10 s. `--peer`
-//! values are deduplicated, then each must be an IP address (no zone ID) and
-//! is used in its canonical form.
+//! Computes text only. It never runs `ufw`, `sudo` or `pkexec`, never reads
+//! the firewall and needs no privileges. Its one child is `ip` (PATH lookup,
+//! `LC_ALL=C`, 10 s each, 25 s for the whole run; the caller wraps the tool
+//! in `timeout 30s`). One compact JSON line on stdout for every outcome.
 //!
-//! - `verify`: for each peer its scope (below), then `pkexec ufw status
-//!   verbose` and the analysis; reply `{state, message, details, legacy}`
-//!   (`details` = the status output, stripped). States: `inactive`,
-//!   `conflict` (a DENY/REJECT/LIMIT that applies), `wide` (an ALLOW from
-//!   Anywhere on the ports), `open` (scoped ALLOWs cover every speaker),
-//!   `present` (no speakers, but a rule commented `Foamy Audio AirPlay`),
-//!   `missing`. For active status with comments, match complete comments against
-//!   `pkexec ufw show added`. Report `legacy: true` only for the exact
-//!   unrestricted 1.0 rule.
-//! - `open`: no peers → `{"state":"nopeers",…}` without elevation. Else the
-//!   scope of every peer first, then check `pkexec ufw show added` for matching
-//!   configured rules. Refuse a conflicting rule. Before issuing a new allow,
-//!   record its scope and user-specific comment. Add with `ufw allow in on <if> proto
-//!   udp from <net> to any port 6001:6002 comment <tag>`. Reply
-//!   `{"state":"applied","message":"Rules applied. Verify to check.",
-//!   "details":<outputs joined by \n>,"rules":[scopes]}`.
-//! - `remove`: nothing recorded and no `--legacy` → `{"state":"none",…}`.
-//!   Else `pkexec ufw delete allow in on <if> proto udp from <net> to any port
-//!   6001:6002 comment <tag>` per recorded scope (dropped after each delete), then
-//!   with `--legacy` delete the unrestricted rule with its original Foamy comment.
-//! - Scope of a peer: `ip -j route get <peer>`; `dev` (before any `@`) must
-//!   match `[A-Za-z0-9_.-]{1,15}` ("No local interface reaches <peer>.").
-//!   With a `gateway`, the peer's own /32 or /128. Without, `ip -j -4|-6 addr
-//!   show dev <if>` and the last local network that contains the peer.
-//! - pkexec exit 126/127 → "Administrator authorization was cancelled or
-//!   denied."; other failures → stderr (else stdout) stripped, else "UFW
-//!   failed." (`ip`: else "ip failed").
-//! - Errors: `{"state":"error","message":<"Could not apply UFW rules." for
-//!   open, "Could not remove UFW rules." for remove, "Could not complete the
-//!   UFW check." otherwise>,"details":<detail>}` exit 1 (usage: exit 2).
+//! - `firewall-help [--peer ADDRESS]…`: `--peer` values are deduplicated,
+//!   then each must be an IP address (no zone ID) and is used in its
+//!   canonical form; at most 256. Reply `{"state","details","commands",
+//!   "record"}`. `commands` holds one `{"interface","network","command"}`
+//!   per distinct scope of the peers (below), in first-seen order, with
+//!   `command` the text `sudo ufw allow in on <if> proto udp from <net> to
+//!   any port 6001:6002 comment '<comment>'`. `state` is `ok`, `nopeers` (no
+//!   `--peer`; no commands) or `error` (no commands; `details` says why, in
+//!   English, for the log). `record` is `{"state","path","details",
+//!   "revision","commands"}` for the rules earlier versions added (the
+//!   record below): `rules` with one `{"interface","network","command"}` per
+//!   recorded rule, `command` the text `sudo ufw delete allow in on <if>
+//!   proto udp from <net> to any port 6001:6002 comment '<comment>'`;
+//!   `none` (no record, or one without rules); `invalid` (unreadable,
+//!   unsafe, oversized, more than 256 rules or not a record; `details` says
+//!   why). `revision` names the content of a record that was read (length
+//!   and FNV-1a hash of its bytes, `[0-9a-f-]{1,40}`), else it is `""`. Exit
+//!   1 when `state` is `error` or the record is `invalid`, else 0; both
+//!   parts are always present, so one failing does not hide the other, and
+//!   an invalid record changes no command of the speakers.
+//! - `firewall-help --forget --revision REVISION`: deletes the record after
+//!   the user removed the recorded rules, and only the record the user was
+//!   shown. It takes the lock the earlier versions wrote the record under
+//!   (an exclusive `flock` on `<record>.lock`, an empty regular file of this
+//!   user, created when missing and never removed), waiting at most 10 s.
+//!   It captures the directory entry in a private directory with a
+//!   no-replace rename. A Linux read lease excludes existing writers while
+//!   the helper checks the captured inode and exact bytes and removes it:
+//!   `{"state":"forgotten","details":""}`. A different revision or inode:
+//!   `"changed"`. No public or retained entry: `"none"`. All three exit 0.
+//!   Lock timeout: `{"state":"busy","details":…}`, exit 1. Read, capture,
+//!   lease or removal failure: `{"state":"error","details":…}`, exit 1.
+//!   Restoration never overwrites a new public entry. If restoration fails,
+//!   details names the retained entry under `.firewall-forget/`.
+//!   A later Forget preserves this entry. If there is no public record, help
+//!   reports the retained path as `invalid` for manual recovery. A new
+//!   valid list still shows its commands, with the retained path in
+//!   `record.details`. `--peer` with `--forget`, `--forget` without exactly one
+//!   well-formed `--revision`, and `--revision` without `--forget` are usage
+//!   errors.
+//! - Scope of a peer: `ip -j route get <peer>`; the whole `dev` must match
+//!   `[A-Za-z0-9_.-]{1,15}` and be no word of UFW's rule grammar (`in`,
+//!   `out`, `proto`, `from`, `to`, `port`, `app`, `comment`, `log`,
+//!   `log-all`), else "No local interface reaches <peer>."; a name with an
+//!   `@` is not cut. With a `gateway` or a `via` (a next hop of the other
+//!   address family), the peer's own /32 or /128. Without, `ip -j -4|-6 addr
+//!   show dev <if>`, of it the entries whose `ifname` is that interface, and
+//!   the most specific local network (longest prefix) that contains the
+//!   peer. A point-to-point address (it has the other end as `address`) is
+//!   no local network, and a /0 is never used; without a network the
+//!   peer's own /32 or /128. A failing `ip`: its stderr (else stdout)
+//!   stripped, at most 2000 characters, else "ip failed".
+//! - The interface, the network and the comment are the only variable
+//!   parts of a command. A user pastes the command into a shell, so the
+//!   interface is the validated name and the network is the canonical form
+//!   of a parsed network (hex digits, `.`, `:`, `/`); nothing else from `ip`
+//!   or the record reaches the text. The comment is `Foamy Audio AirPlay`,
+//!   or `Foamy Audio AirPlay uid <uid>` with this process's numeric user id.
+//!   A delete command has the comment of its recorded rule (below). An
+//!   allow command has `Foamy Audio AirPlay`, except for a scope that a
+//!   recorded rule covers (same interface and network): then it has that
+//!   rule's comment (of the first such rule). UFW changes the comment of an
+//!   existing rule when an `allow` differs only there, and the recorded
+//!   delete command would no longer match.
+//! - A `--peer` that is no address, or more than 256 of them:
+//!   `{"state":"error","details":…}` exit 1. A usage error: the same reply
+//!   with the usage text in `details`, exit 2.
 //!
-//! Record: `$FOAMY_AUDIO_FIREWALL_STATE` (test override; empty = unset), else
-//! `${XDG_STATE_HOME:-$HOME/.local/state}/foamy-audio/firewall.json`,
-//! `{"rules":[{"interface","network","userTagged":true}]}`; older records without
-//! `userTagged` use the original Foamy comment. A missing record starts empty. Read errors, invalid
-//! JSON, or an invalid interface or network abort before any UFW command.
-//! Written like the AirPlay state. Apply and Remove use the same exclusive
-//! `.lock` file. A writer inherits the empty, read-write lock file on stdin.
-//! pkexec preserves stdin through exec and UFW keeps it open during the write.
-//! A retry waits up to 130 s, including when the original helper has exited.
-//! On timeout the record remains available for retry. The kernel releases the
-//! lock on last close or reboot, independent of process IDs.
+//! Record: `${XDG_STATE_HOME:-$HOME/.local/state}/foamy-audio/firewall.json`
+//! (an empty `XDG_STATE_HOME` counts as unset),
+//! `{"rules":[{"interface","network","userTagged":true}]}`, written by the
+//! earlier versions that added UFW rules themselves; this version only reads
+//! or deletes it. A rule with `userTagged` has the comment `Foamy Audio AirPlay
+//! uid <uid>`, one without has `Foamy Audio AirPlay`. The file must be a
+//! regular file (never a symlink) owned by this user, writable by nobody
+//! else and at most 1 MiB, with at most 256 rules and a valid interface and
+//! a network without host bits in every rule. A key that the earlier
+//! versions never wrote (next to `rules`, or in a rule), or a key that is
+//! there twice, makes the record invalid: Forget would delete content that
+//! was never shown. For more than 256 rules `details` is "The record has
+//! more than 256 rules, too many to show. Open the file to see them:
+//! <path>".
 //!
 //! # `microphone-peak`: levels only, samples stay in memory
 //!
@@ -218,22 +258,22 @@
 //! SIGTERM, 1 s, then SIGKILL, and is reaped.
 //!
 //! A helper bug exits 101 (with the tool's JSON error reply for `airplay`
-//! and `ufw`), never 126 or 127.
+//! and `firewall-help`), never 126 or 127.
 
 mod airplay;
+mod firewall;
 mod mic;
 mod py;
 mod run;
-mod ufw;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: foamy-audio-helper airplay|ufw|microphone-peak …";
+const USAGE: &str = "usage: foamy-audio-helper airplay|firewall-help|microphone-peak …";
 
 // These files authorize cleanup of external resources. Check the descriptor
 // that supplies the bytes, so a path swap cannot bypass the ownership check.
-fn read_owned_record(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+fn open_owned_record(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let file = std::fs::OpenOptions::new()
@@ -250,7 +290,11 @@ fn read_owned_record(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<
             "expected a regular file owned by this user and writable only by its owner",
         ));
     }
-    foamy_helper::io::read_limited(file, limit)
+    Ok(file)
+}
+
+fn read_owned_record(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    foamy_helper::io::read_limited(open_owned_record(path)?, limit)
 }
 
 fn main() -> ExitCode {
@@ -263,7 +307,7 @@ fn main() -> ExitCode {
     };
     match tool.as_ref().and_then(|tool| tool.to_str()) {
         Some("airplay") => airplay::main(args),
-        Some("ufw") => ufw::main(args),
+        Some("firewall-help") => firewall::main(args),
         Some("microphone-peak") => mic::main(args),
         _ => {
             eprintln!("{USAGE}");

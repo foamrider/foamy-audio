@@ -135,6 +135,27 @@ test("untyped sources", () => {
   assert.equal(Model.isUntypedSource({ name: "other", isSink: false, isStream: false }, availability), false)
 })
 
+test("unplugged microphones stay out of the list; the current one, unknown names and an empty snapshot stay", () => {
+  const builtin = { name: "alsa_input.builtin" }
+  const headset = { name: "alsa_input.headset" }
+  const virtual = { name: "easyeffects_source" }
+  const nameless = { name: "" }
+  const all = [builtin, headset, virtual]
+  // [label, candidates, snapshot, current device, expected list]
+  for (const [label, candidates, snapshot, current, expected] of [
+    ["unplugged headset hidden", all, { "alsa_input.builtin": true, "alsa_input.headset": false }, builtin, [builtin, virtual]],
+    ["the current device stays, first, when unplugged", all, { "alsa_input.headset": false }, headset, [headset, builtin, virtual]],
+    ["the current device outside the candidates comes first", [builtin, headset], { "alsa_input.headset": false }, virtual, [virtual, builtin]],
+    ["a snapshot not loaded yet hides nothing", all, {}, null, all],
+    ["names the snapshot does not list stay", all, { other: false }, null, all],
+    ["plugged in again: shown again", all, { "alsa_input.headset": true }, null, all],
+    ["a nameless node is never hidden", [nameless, headset], { "": false, "alsa_input.headset": false }, null, [nameless]],
+    ["the cache, with nothing current: an unplugged device is not offered", [headset, builtin], { "alsa_input.headset": false }, null, [builtin]],
+    ["the cache, every device unplugged: nothing offered", [headset], { "alsa_input.headset": false }, null, []],
+  ])
+    assert.deepEqual(Model.availableDevices(candidates, snapshot, current), expected, label)
+})
+
 test("app labels follow the matching media player (Arrays and Quickshell list wrappers)", () => {
   const sp = { identity: "Spotify", desktopEntry: "spotify", isPlaying: true, canPlay: true }
   const ff = { identity: "Mozilla Firefox", desktopEntry: "firefox", isPlaying: true, canPlay: true }
@@ -235,4 +256,138 @@ test("a stream's icon name is a theme name only, never a path or URL", () => {
   ])
     assert.equal(Model.isThemeIconName(value), false, JSON.stringify(value))
   assert.equal(Model.isThemeIconName("a".repeat(255)), true, "the longest name")
+})
+
+test("firewall help: a reply is taken only when every command has the documented form", () => {
+  const rule = (scope, comment) => `allow in on ${scope.interface} proto udp from ${scope.network} to any port 6001:6002 comment '${comment}'`
+  const plain = "Foamy Audio AirPlay"
+  const tagged = "Foamy Audio AirPlay uid 1000"
+  const lan = { interface: "wlan0", network: "192.0.2.0/24" }
+  const v6 = { interface: "eth0", network: "2001:db8::/64" }
+  const allow = (scope, comment) => Object.assign({ command: "sudo ufw " + rule(scope, comment || plain) }, scope)
+  const remove = (scope, comment) => Object.assign({ command: "sudo ufw delete " + rule(scope, comment || plain) }, scope)
+  const reply = (state, commands, record) => JSON.stringify({
+    state, details: "", commands,
+    record: Object.assign({ state: "none", path: "/state/firewall.json", details: "", revision: "", commands: [] }, record)
+  })
+  const rules = commands => ({ state: "rules", revision: "2a-00ff", commands })
+  // An entry with other command text than its interface and network give.
+  const text = (entry, command) => Object.assign({}, entry, { command })
+
+  assert.deepEqual(Model.parseFirewallHelp(reply("ok", [allow(lan)], rules([remove(v6, tagged)]))), {
+    state: "ok", commands: [allow(lan).command], recordState: "rules", recordCommands: [remove(v6, tagged).command],
+    recordRevision: "2a-00ff", recordPath: "/state/firewall.json", recordRecoveryPath: "", details: ""
+  })
+  assert.deepEqual(Model.parseFirewallHelp(reply("nopeers", [], {})), {
+    state: "nopeers", commands: [], recordState: "none", recordCommands: [],
+    recordRevision: "", recordPath: "/state/firewall.json", recordRecoveryPath: "", details: ""
+  })
+  // Two recorded rules for one scope: the first one's comment.
+  assert.deepEqual(Model.parseFirewallHelp(reply("ok", [allow(lan)], rules([remove(lan), remove(lan, tagged)]))).commands, [allow(lan).command])
+  // The allow command for a scope the record holds carries that rule's comment.
+  assert.deepEqual(Model.parseFirewallHelp(reply("ok", [allow(lan, tagged), allow(v6)], rules([remove(lan, tagged)]))).commands,
+    [allow(lan, tagged).command, allow(v6).command])
+  // Both ends of each family's prefixes and the forms of an IPv6 address.
+  for (const network of ["192.0.2.39/32", "10.0.0.0/8", "128.0.0.0/1", "255.255.255.255/32", "2001:db8::7/128", "::ffff:192.0.2.0/120", "8000::/1", "::1/128", "1:2:3:4:5:6:7::/112", "1:2:3:4:5:6:7:8/128", "64:ff9b::192.0.2.0/120"]) {
+    const scope = { interface: "wlan0", network }
+    assert.deepEqual(Model.parseFirewallHelp(reply("ok", [allow(scope)], {})).commands, [allow(scope).command], network)
+  }
+  // Both details reach the log line; a path's control characters do not reach the text.
+  const invalid = Model.parseFirewallHelp(JSON.stringify({
+    state: "error", details: "no route", commands: [],
+    record: { state: "invalid", path: "/state/fire\nwall.json", details: "not a record", revision: "", commands: [] }
+  }))
+  assert.equal(invalid.state + "/" + invalid.recordState, "error/invalid")
+  assert.equal(invalid.details, "no route; not a record")
+  assert.equal(invalid.recordPath, "/state/fire wall.json")
+  // An old record may hold a rule for every address: its delete command shows.
+  for (const network of ["0.0.0.0/0", "::/0"]) {
+    const every = { interface: "wlan0", network }
+    assert.deepEqual(Model.parseFirewallHelp(reply("nopeers", [], rules([remove(every)]))).recordCommands, [remove(every).command], network)
+  }
+  // The path is kept up to 4096 characters and the details up to 2000.
+  const sized = (path, details) => Model.parseFirewallHelp(JSON.stringify({
+    state: "error", details, commands: [],
+    record: { state: "invalid", path, details: "", revision: "", commands: [] }
+  }))
+  assert.equal(sized("/" + "p".repeat(4095), "").recordPath.length, 4096)
+  assert.equal(sized("/" + "p".repeat(4096), "").recordPath, "")
+  assert.equal(sized("", "d".repeat(2000)).details, "d".repeat(2000))
+  assert.equal(sized("", "d".repeat(2001)).details, "d".repeat(2000))
+  // An invalid record leaves the speakers' command usable.
+  assert.deepEqual(Model.parseFirewallHelp(reply("ok", [allow(lan)], { state: "invalid" })).commands, [allow(lan).command])
+
+  const good = allow(lan).command
+  const rejected = [
+    ["not JSON", "oops"],
+    ["empty", ""],
+    ["null", "null"],
+    ["no record", JSON.stringify({ state: "nopeers", commands: [] })],
+    ["unknown state", reply("open", [], {})],
+    ["unknown record state", reply("ok", [allow(lan)], { state: "wide" })],
+    ["ok without a command", reply("ok", [], {})],
+    ["nopeers with a command", reply("nopeers", [allow(lan)], {})],
+    ["rules without a command", reply("ok", [allow(lan)], { state: "rules", revision: "2a-00ff" })],
+    ["text before the command", reply("ok", [text(lan, "id; " + good)], {})],
+    ["a line before the command", reply("ok", [text(lan, "\n" + good)], {})],
+    ["a line end after the command", reply("ok", [text(lan, good + "\n")], {})],
+    ["a second command on the line", reply("ok", [text(lan, good + "; id")], {})],
+    ["a second line", reply("ok", [text(lan, good + "\nid")], {})],
+    ["another command", reply("ok", [text(lan, "sudo ufw disable")], {})],
+    ["a wider rule", reply("ok", [text(lan, "sudo ufw allow 6001:6002/udp comment 'Foamy Audio AirPlay'")], {})],
+    ["a quote in the interface", reply("ok", [allow({ interface: "wl'an0", network: lan.network })], {})],
+    ["a shell expansion as network", reply("ok", [allow({ interface: "wlan0", network: "$(id)/24" })], {})],
+    ["another comment", reply("ok", [text(lan, good + " && id")], {})],
+    ["a command that is not text", reply("ok", [text(lan, 42)], {})],
+    ["an entry that is null", reply("ok", [null], {})],
+    ["commands not a list", JSON.stringify({ state: "ok", commands: "x", record: { state: "none", commands: [] } })],
+    ["too many commands", reply("ok", Array.from({ length: 257 }, () => allow(lan)), {})],
+    ["too many recorded rules", reply("ok", [allow(lan)], rules(Array.from({ length: 257 }, () => remove(lan))))],
+    // Each list holds its own kind of command only.
+    ["a delete command among the allow commands", reply("ok", [remove(lan)], {})],
+    ["an allow command among the recorded rules", reply("ok", [allow(lan)], rules([allow(v6)]))],
+    // A prefix the address family does not have.
+    ["an IPv4 prefix above 32", reply("ok", [allow({ interface: "wlan0", network: "192.0.2.0/33" })], {})],
+    ["an IPv6 prefix above 128", reply("ok", [allow({ interface: "eth0", network: "2001:db8::/129" })], {})],
+    ["a prefix with a leading zero", reply("ok", [allow({ interface: "wlan0", network: "192.0.2.0/024" })], {})],
+    ["a network that is no address", reply("ok", [allow({ interface: "wlan0", network: "12345/24" })], {})],
+    // A suggestion for every address.
+    ["an IPv4 allow for every address", reply("ok", [allow({ interface: "wlan0", network: "0.0.0.0/0" })], {})],
+    ["an IPv6 allow for every address", reply("ok", [allow({ interface: "wlan0", network: "::/0" })], {})],
+    // Addresses that are not well formed, in both lists.
+    ...["999.999.999.999/24", "256.0.0.0/8", "1.2.3/24", "1.2.3.4.5/24", "01.2.3.4/24", "1.2.3.4:5/24", ":::/24", "1::2::3/64", "1::2::3:4:5:6:7:8/64",
+      "1:2:3:4:5:6:7/64", "1:2:3:4:5:6:7:8:9/64", "1:2:3:4:5:6:7:8::/64", "12345::/64", "2001:DB8::/64", "::1.2.3/64", "1.2.3.4::/64", ":/64", "1:/64", "/24"].flatMap(network => {
+      const scope = { interface: "wlan0", network }
+      return [["an allow for " + network, reply("ok", [allow(scope)], {})], ["a recorded rule for " + network, reply("nopeers", [], rules([remove(scope)]))]]
+    }),
+    // The command is for another interface or network than its entry names.
+    ["another interface than the entry's", reply("ok", [text({ interface: "eth0", network: lan.network }, good)], {})],
+    ["another network than the entry's", reply("ok", [text({ interface: "wlan0", network: "192.0.2.0/25" }, good)], {})],
+    ["an entry without interface and network", reply("ok", [{ command: good }], {})],
+    ["text before a recorded rule's command", reply("nopeers", [], rules([text(lan, "id; " + remove(lan).command)]))],
+    ["a line end after a recorded rule's command", reply("nopeers", [], rules([text(lan, remove(lan).command + "\n")]))],
+    ["text after a recorded rule's command", reply("nopeers", [], rules([text(lan, remove(lan).command + "; id")]))],
+    ["a recorded rule for another interface than its entry's", reply("nopeers", [], rules([text(v6, remove(lan).command)]))],
+    // The allow command has the comment of the first recorded rule for its scope.
+    ["a plain allow, the record has a tagged rule for the scope", reply("ok", [allow(lan)], rules([remove(lan, tagged)]))],
+    ["a tagged allow, the first recorded rule for the scope is plain", reply("ok", [allow(lan, tagged)], rules([remove(lan), remove(lan, tagged)]))],
+    ["a plain allow, the first recorded rule for the scope is tagged", reply("ok", [allow(lan)], rules([remove(lan, tagged), remove(lan)]))],
+    // A tagged comment on an allow command needs that rule in the record.
+    ["a tagged allow without a record", reply("ok", [allow(lan, tagged)], {})],
+    ["a tagged allow, the record has another network", reply("ok", [allow(lan, tagged)], rules([remove(v6, tagged)]))],
+    ["a tagged allow, the record has another interface", reply("ok", [allow(lan, tagged)], rules([remove({ interface: "eth0", network: lan.network }, tagged)]))],
+    ["a tagged allow, the record has the plain comment", reply("ok", [allow(lan, tagged)], rules([remove(lan)]))],
+    ["a tagged allow, the record has another user's comment", reply("ok", [allow(lan, tagged)], rules([remove(lan, "Foamy Audio AirPlay uid 1001")]))],
+    // Forget names the record by its revision.
+    ["rules without a revision", reply("nopeers", [], { state: "rules", commands: [remove(lan)] })],
+    ["rules with a revision that is no revision", reply("nopeers", [], { state: "rules", revision: "1-a; id", commands: [remove(lan)] })],
+    ["rules with a revision that is no text", reply("nopeers", [], { state: "rules", revision: 7, commands: [remove(lan)] })],
+  ]
+  for (const [label, raw] of rejected)
+    assert.equal(Model.parseFirewallHelp(raw), null, label)
+
+  for (const state of ["forgotten", "none", "changed"])
+    assert.equal(Model.firewallForgetResult(JSON.stringify({ state, details: "" })), state)
+  for (const raw of ["", "oops", "null", JSON.stringify({ state: "error", details: "x" }), JSON.stringify({ state: "busy", details: "x" }), JSON.stringify({ state: "ok" }), JSON.stringify({ state: ["forgotten"] })])
+    assert.equal(Model.firewallForgetResult(raw), "", raw)
 })

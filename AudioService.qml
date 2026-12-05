@@ -14,7 +14,7 @@ import "kit/FoamyNative.js" as FoamyNative
 // Audio state shared by every Foamy Audio bar instance (4.5 draws one bar per
 // monitor): the PipeWire device model, the volume sink behind any DSP sink,
 // platform node hiding and untyped inputs, the AirPlay discovery session and
-// the AirPlay firewall helper. Panels join FoamyMember scope "audio"; an open
+// the firewall help of Settings. Panels join FoamyMember scope "audio"; an open
 // popup raises demand, which starts AirPlay discovery and the availability
 // refresh.
 Singleton {
@@ -152,15 +152,12 @@ Singleton {
     return list
   }
 
-  readonly property var rawAudioSources: {
-    var list = candidateSources.slice()
-    if (source && list.indexOf(source) < 0)
-      list.unshift(source)
-    return list
-  }
+  readonly property var rawAudioSources: Model.availableDevices(candidateSources, sourceAvailability, source)
 
   readonly property var audioSinks: rawAudioSinks.length > 0 ? rawAudioSinks : cachedAudioSinks
-  readonly property var audioSources: rawAudioSources.length > 0 ? rawAudioSources : cachedAudioSources
+  // The cache bridges PipeWire churn; a device the newest snapshot reports
+  // unplugged is not offered from it.
+  readonly property var audioSources: rawAudioSources.length > 0 ? rawAudioSources : Model.availableDevices(cachedAudioSources, sourceAvailability, null)
   readonly property var audioStreams: {
     var list = []
     for (var i = 0; i < candidateStreams.length; i++)
@@ -762,99 +759,245 @@ Singleton {
     }
   }
 
-  // ---- Firewall (Settings → AirPlay firewall) ------------------------------
-  property string firewallState: ""
-  property string firewallMessage: ""
-  property bool firewallLegacy: false
-  property string firewallPending: ""
-  readonly property bool firewallBusy: firewallProc.running
-  readonly property alias firewallProcess: firewallProc
-  readonly property var firewallMessages: ({
-      open: "The speakers can reach PipeWire.",
-      wide: "Ports are open to every network. Remove the rule, then apply to limit it to this network.",
-      missing: "No rule lets the speakers in. Apply to allow this network.",
-      present: "A Foamy Audio rule exists. Find speakers to check it.",
-      conflict: "A blocking rule may affect AirPlay. Review the UFW rules.",
-      inactive: "UFW is inactive.",
-      applied: "Rule added for this network. Verify to check.",
-      removed: "Foamy Audio rules removed.",
-      none: "No Foamy Audio rules to remove.",
-      nopeers: "No AirPlay speakers found yet."
-    })
+  // ---- Firewall help (Settings → Troubleshooting) -------------------------
+  // The helper's `firewall-help` computes, as text, the UFW command that lets
+  // the speakers found reach this computer, and the delete commands of rules
+  // earlier versions recorded. The user copies and runs them: nothing here
+  // runs with privileges or reads the firewall. The helper runs only while a
+  // Settings page has the entry open (openFirewallHelp), never by itself.
+  //
+  // Every lookup has a number. Asking for one clears what is shown at once,
+  // so no command of an earlier lookup can be copied while it runs, and a
+  // reply counts only for the newest number.
+  property string firewallHelpState: "" // "", "checking", "ok", "nopeers", "error", "unavailable"
+  property var firewallHelpCommands: []
+  property string firewallRecordState: "none" // "none", "rules", "invalid"
+  property var firewallRecordCommands: []
+  // Names the record whose rules show: Forget deletes only that one.
+  property string firewallRecordRevision: ""
+  property string firewallRecordPath: ""
+  property string firewallRecordRecoveryPath: ""
+  property bool firewallForgetFailed: false
+  // The entries that are open (one Settings page per monitor panel).
+  property int firewallHelpViewers: 0
+  property int firewallHelpRequest: 0
+  readonly property bool firewallHelpBusy: firewallHelpProc.running
+  readonly property bool firewallForgetting: firewallHelpProc.running && firewallHelpProc.forget
+  // The speakers the command is for.
+  readonly property var firewallPeers: {
+    const addresses = []
+    for (let i = 0; i < airplayPeers.length; i++)
+      if (airplayPeers[i] && airplayPeers[i].address)
+        addresses.push(String(airplayPeers[i].address))
+    return addresses
+  }
+  readonly property string firewallPeersKey: firewallPeers.join(" ")
+  // Other speakers while an entry is open: the command shown is not theirs.
+  onFirewallPeersKeyChanged: if (firewallHelpViewers > 0)
+    requestFirewallHelp()
 
-  function firewallAction(action) {
-    if (firewallProc.running)
-      return
-    const command = [action]
-    if (action !== "remove") {
-      const peers = root.airplayPeers
-      for (let i = 0; i < peers.length; i++)
-        if (peers[i] && peers[i].address)
-          command.push("--peer", String(peers[i].address))
-    } else if (firewallLegacy) {
-      command.push("--legacy")
-    }
-    firewallPending = action
-    firewallState = ""
-    firewallMessage = ""
-    firewallProc.pending = true
-    firewallProc.command = FoamyNative.command(root.pluginDir, "foamy-audio-helper", ["ufw"].concat(command))
-    firewallProc.running = true
+  function openFirewallHelp() {
+    firewallHelpViewers++
+    copyFailed = false
+    firewallForgetFailed = false
+    requestFirewallHelp()
+  }
+  function closeFirewallHelp() {
+    if (firewallHelpViewers > 0)
+      firewallHelpViewers--
+  }
+  // Retry after a failed lookup.
+  function retryFirewallHelp() {
+    if (firewallHelpViewers > 0)
+      requestFirewallHelp()
   }
 
-  function finishFirewall(code, output, errors) {
-    if (!firewallProc.pending)
+  function showFirewallHelp(state, help) {
+    firewallHelpState = state
+    firewallHelpCommands = help ? help.commands : []
+    firewallRecordState = help ? help.recordState : "none"
+    firewallRecordCommands = help ? help.recordCommands : []
+    firewallRecordRevision = help ? help.recordRevision : ""
+    firewallRecordPath = help ? help.recordPath : ""
+    firewallRecordRecoveryPath = help ? help.recordRecoveryPath : ""
+  }
+
+  function requestFirewallHelp() {
+    firewallHelpRequest++
+    showFirewallHelp("checking", null)
+    startFirewallHelp()
+  }
+
+  // One run at a time: a run that ends starts the lookup asked for meanwhile.
+  function startFirewallHelp() {
+    if (firewallHelpProc.running || firewallHelpState !== "checking")
       return
-    firewallProc.pending = false
-    if (FoamyNative.unavailable(code)) {
-      // No helper for this CPU: say so; firewall actions only run on request.
-      firewallState = "error"
-      firewallMessage = FoamyNative.UNAVAILABLE_TEXT
+    if (firewallHelpViewers === 0) {
+      // Every entry closed before the lookup could start: nobody waits for it.
+      showFirewallHelp("", null)
       return
     }
-    if (code < 0) {
-      firewallState = "error"
-      firewallMessage = "Could not complete the UFW check."
-      console.warn("Foamy Audio UFW: helper process failed to start")
+    const args = ["firewall-help"]
+    for (let i = 0; i < firewallPeers.length; i++)
+      args.push("--peer", firewallPeers[i])
+    firewallHelpProc.begin(args, false, firewallHelpRequest)
+  }
+
+  // After the user deleted the recorded rules: drop the record that shows.
+  function forgetFirewallRules() {
+    if (firewallHelpProc.running || firewallRecordState !== "rules" || firewallRecordRecoveryPath !== "" || firewallRecordRevision === "")
+      return
+    firewallForgetFailed = false
+    firewallHelpProc.begin(["firewall-help", "--forget", "--revision", firewallRecordRevision], true, firewallHelpRequest)
+  }
+
+  function finishFirewallHelp(code, output, forget, request) {
+    if (forget) {
+      // "changed" is no failure: the record is another one now, and the
+      // lookup below shows it. Without a helper for this CPU the lookup
+      // says so.
+      firewallForgetFailed = code !== 0 || Model.firewallForgetResult(output) === ""
+      if (firewallForgetFailed)
+        console.warn("Foamy Audio firewall help: could not forget the recorded rules:", String(output).trim().slice(0, 2000))
+      firewallHelpRequest++
+      showFirewallHelp("checking", null)
+    } else if (request === firewallHelpRequest) {
+      // Only the newest lookup's end counts, whatever its exit code.
+      if (firewallHelpViewers === 0) {
+        showFirewallHelp("", null)
+      } else if (FoamyNative.unavailable(code)) {
+        // No helper for this CPU: say so. A reopened entry asks again.
+        showFirewallHelp("unavailable", null)
+      } else {
+        // The helper replies with exit 0, or 1 for an error it reports
+        // (native/src/main.rs). Any other end (its deadline, a crash, a
+        // command that never started) has no reply to read.
+        const help = code === 0 || code === 1 ? Model.parseFirewallHelp(output) : null
+        showFirewallHelp(help ? help.state : "error", help)
+        // No list is left: "the list was left unchanged" would be about
+        // nothing. A lookup that failed says nothing about the list.
+        if (help && help.recordState === "none")
+          firewallForgetFailed = false
+        if (!help)
+          console.warn("Foamy Audio firewall help: the helper failed or sent an invalid reply, exit", code)
+        else if (help.details !== "")
+          console.warn("Foamy Audio firewall help:", help.details)
+      }
       return
     }
-    try {
-      const result = JSON.parse(output)
-      if (!result || !result.state || typeof result.message !== "string" || typeof result.details !== "string")
-        throw new Error("Invalid UFW helper response")
-      firewallState = code === 0 ? String(result.state) : "error"
-      if (result.legacy !== undefined)
-        firewallLegacy = result.legacy === true
-      if (firewallState === "removed")
-        firewallLegacy = false
-      firewallMessage = result.details === "Administrator authorization was cancelled or denied." ? "Authorization cancelled or denied." : firewallMessages[firewallState] || result.message
-      if (code !== 0)
-        console.warn("Foamy Audio UFW:", result.details)
-    } catch (error) {
-      firewallState = "error"
-      firewallMessage = "Could not complete the UFW check."
-      console.warn("Foamy Audio UFW:", errors.trim() || String(error))
-    }
+    // The end of an older lookup is dropped; the newest one runs now.
+    // Deferred: out of the process's own signal handler.
+    Qt.callLater(startFirewallHelp)
   }
 
   Process {
-    id: firewallProc
+    id: firewallHelpProc
     property bool pending: false
+    property bool forget: false
+    property int request: 0
+
+    function begin(args, forgetting, number) {
+      pending = true
+      forget = forgetting
+      request = number
+      // The helper gives itself 25 s (native/src/firewall.rs, RUN_BUDGET).
+      command = ["timeout", "--kill-after=1s", "30s"].concat(FoamyNative.command(root.pluginDir, "foamy-audio-helper", args))
+      running = true
+    }
+    // The one end of a run: exited, or never started (then Quickshell emits
+    // no exited(), only running -> false).
+    function finish(code, output) {
+      if (!pending)
+        return
+      pending = false
+      root.finishFirewallHelp(code, output, forget, request)
+    }
     stdout: StdioCollector {
-      id: firewallOutput
+      id: firewallHelpOutput
       waitForEnd: true
     }
-    stderr: StdioCollector {
-      id: firewallErrors
-      waitForEnd: true
+    onExited: function (code, status) {
+      finish(status === 0 ? code : -1, firewallHelpOutput.text)
     }
-    onExited: function (code) {
-      root.finishFirewall(code, firewallOutput.text, firewallErrors.text)
-    }
-    // After exited() pending is already false; without exited() (a command
-    // that could not start) Quickshell only flips running back to false.
     onRunningChanged: if (!running)
-      root.finishFirewall(-1, "", "")
+      finish(-1, "")
+  }
+
+  // ---- Copy (the commands of the firewall help) --------------------------
+  // The text goes to wl-copy on standard input, never into an argument. One
+  // copy runs at a time and the last request wins: a request made during a
+  // run replaces the one that waited, and only it runs next.
+  property string copiedText: ""
+  property bool copyFailed: false
+
+  function copyText(text) {
+    copyProc.next = String(text)
+    copyProc.waiting = true
+    drainCopy()
+  }
+
+  function drainCopy() {
+    // `running` too: Quickshell reports the exit before it clears `running`,
+    // and a start in between would be lost.
+    if (copyProc.pending || copyProc.running || !copyProc.waiting)
+      return
+    copyProc.waiting = false
+    copyProc.text = copyProc.next
+    copyProc.next = ""
+    copyFailed = false
+    copyProc.pending = true
+    copyProc.stdinEnabled = true
+    copyProc.running = true
+  }
+
+  function finishCopy(ok) {
+    if (!copyProc.pending)
+      return
+    copyProc.pending = false
+    copyProc.stdinEnabled = false
+    // With a newer request waiting, its outcome is the one to show.
+    if (!copyProc.waiting) {
+      copiedText = ok ? copyProc.text : ""
+      copyFailed = !ok
+      if (ok)
+        copiedTimer.restart()
+    }
+    copyProc.text = ""
+    // Deferred: out of the process's own signal handler. A request made
+    // before it runs starts at once and this call then finds nothing to do.
+    if (copyProc.waiting)
+      Qt.callLater(drainCopy)
+  }
+
+  Process {
+    id: copyProc
+    property string text: ""
+    property string next: ""
+    property bool waiting: false
+    property bool pending: false
+    // Under timeout, so a stuck wl-copy cannot hold back later copies.
+    command: ["timeout", "--kill-after=1s", "5s", "wl-copy"]
+    onStarted: {
+      write(copyProc.text)
+      // Closes standard input: wl-copy reads to its end.
+      copyProc.stdinEnabled = false
+    }
+    onExited: function (code, status) {
+      root.finishCopy(status === 0 && code === 0)
+    }
+    onRunningChanged: if (!running) {
+      root.finishCopy(false)
+      // A request that waited for `running` to clear starts now.
+      if (copyProc.waiting)
+        Qt.callLater(root.drainCopy)
+    }
+  }
+
+  // How long a Copy button says "Copied".
+  Timer {
+    id: copiedTimer
+    interval: 2000
+    onTriggered: root.copiedText = ""
   }
 
   Component.onCompleted: {

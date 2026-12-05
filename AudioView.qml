@@ -52,6 +52,8 @@ PanelKeyCatcher {
         view.wirelessExpanded = true
     }
     function onEditingSettingsChanged() {
+      // The troubleshooting entry starts closed each time Settings shows.
+      firewallHelp.expanded = false
       if (view.editing)
         Qt.callLater(function () {
           settingsPage.resetScroll()
@@ -227,16 +229,6 @@ PanelKeyCatcher {
       toggleSection("apps")
     else if (key === "w")
       toggleSection("wireless")
-  }
-
-  // The firewall action the buttons last started (its button spins while busy).
-  property string firewallPending: ""
-  readonly property string activeFirewallPending: audio.firewallPending || firewallPending
-  function firewall(action) {
-    if (audio.firewallBusy)
-      return
-    firewallPending = action
-    audio.firewallAction(action)
   }
 
   // AirPlay scanning dots; static under reduced motion, nothing while hidden.
@@ -502,60 +494,12 @@ PanelKeyCatcher {
 
     FoamySettingsSection {
       width: parent.width
-      title: FoamyI18n.t("AirPlay firewall")
-      description: FoamyI18n.t("Speakers send timing data back on UDP 6001–6002. Apply allows only the network your speakers are on. Each action asks for administrator authorization.")
-      // Form buttons (DESIGN.md "Buttons"): Verify reads the rules, Apply is
-      // the form's one primary action, Remove is destructive and sits apart.
-      RowLayout {
+      title: FoamyI18n.t("Troubleshooting")
+      FirewallHelp {
+        id: firewallHelp
         width: parent.width
-        spacing: FoamyStyle.gap
-        FoamyButton {
-          objectName: "audioFirewallVerify"
-          focusable: true
-          text: FoamyI18n.t("Verify")
-          iconName: "check"
-          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "verify"
-          actionEnabled: !view.audio.firewallBusy
-          tooltipText: FoamyI18n.t("Read the UFW rules")
-          onClicked: view.firewall("verify")
-        }
-        FoamyButton {
-          objectName: "audioFirewallApply"
-          focusable: true
-          kind: "primary"
-          text: FoamyI18n.t("Apply")
-          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "open"
-          actionEnabled: !view.audio.firewallBusy
-          enabled: view.audio.airplayPeerCount > 0 && view.audio.firewallState !== "open"
-          tooltipText: view.audio.airplayPeerCount > 0 ? FoamyI18n.tn("Allow the network of %1 speakers", view.audio.airplayPeerCount) : FoamyI18n.t("No AirPlay speakers found yet.")
-          onClicked: view.firewall("open")
-        }
-        Item {
-          Layout.fillWidth: true
-        }
-        FoamyButton {
-          objectName: "audioFirewallRemove"
-          focusable: true
-          kind: "destructive"
-          text: FoamyI18n.t("Remove")
-          iconName: "trash"
-          busy: view.audio.firewallBusy === true && view.activeFirewallPending === "remove"
-          actionEnabled: !view.audio.firewallBusy
-          tooltipText: FoamyI18n.t("Remove the rules Foamy Audio added")
-          onClicked: view.firewall("remove")
-        }
-      }
-      Text {
-        width: parent.width
-        visible: view.audio.firewallBusy || view.audio.firewallMessage !== ""
-        text: view.audio.firewallBusy ? FoamyI18n.t("Checking…") : FoamyI18n.t(view.audio.firewallMessage)
-        textFormat: Text.PlainText
-        horizontalAlignment: Text.AlignLeft
-        wrapMode: Text.WordWrap
-        color: view.audio.firewallState === "error" ? FoamyPalette.onSurface(FoamyPalette.error) : ["conflict", "wide"].indexOf(view.audio.firewallState) >= 0 ? FoamyPalette.onSurface(Commons.Color.urgent) : FoamyPalette.secondaryText
-        font.family: FoamyStyle.fontFamily
-        font.pixelSize: FoamyStyle.font.bodySmall
-        Accessible.role: view.audio.firewallState === "error" ? Accessible.AlertMessage : Accessible.StaticText
+        audio: view.audio
+        onRevealRequested: settingsPage.ensureVisible(firewallHelp)
       }
     }
   }

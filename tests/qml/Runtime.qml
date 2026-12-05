@@ -429,15 +429,17 @@ ShellRoot {
     shell.key(view, "s")
     eq(first.editingSettings, true, "s opens Settings")
     eq(view.blocked, true, "settings page owns the keys")
-    // Firewall actions are form buttons: Verify, Apply (primary), Remove (destructive).
-    var verify = findNamed(view, "audioFirewallVerify")
-    var apply = findNamed(view, "audioFirewallApply")
-    var remove = findNamed(view, "audioFirewallRemove")
-    check(verify !== null && apply !== null && remove !== null, "firewall buttons exist")
-    if (verify && apply && remove) {
-      eq(verify.kind + "/" + apply.kind + "/" + remove.kind, "secondary/primary/destructive", "firewall button kinds")
-      eq(verify.focusable && apply.focusable && remove.focusable, true, "firewall buttons join the Tab chain")
-      eq(apply.enabled, false, "Apply waits for speakers")
+    // The troubleshooting entry is a closed row in the Tab chain. Closed, it
+    // shows no command and has not asked the helper for one.
+    var help = findNamed(view, "audioFirewallHelp")
+    var helpRow = findNamed(view, "audioFirewallHelpRow")
+    var helpContent = findNamed(view, "audioFirewallHelpContent")
+    check(help !== null && helpRow !== null && helpContent !== null, "the troubleshooting entry exists")
+    if (help && helpRow && helpContent) {
+      eq(help.expanded, false, "the troubleshooting entry is closed by default")
+      eq(helpContent.visible, false, "a closed troubleshooting entry shows no content")
+      eq(helpRow.activeFocusOnTab, true, "the troubleshooting row joins the Tab chain")
+      eq(Audio.AudioService.firewallHelpState + "/" + Audio.AudioService.firewallHelpBusy, "/false", "a closed troubleshooting entry starts no helper")
     }
     first.save("showPercentage", false)
     eq(mockBar.saved.length, 1, "setting saved inline")
@@ -554,34 +556,8 @@ ShellRoot {
       ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1)
       ev.destroy()
       eq(first.opened, false, "Esc closes the popup opened again after Settings")
-      shell.firewallFailedStart()
+      shell.volumeSink()
     }, "opened again, the list has the keys")
-  }
-
-  // Firewall state and process live once on AudioService across all monitor
-  // panels, and a command that fails to start settles through onRunningChanged.
-  function firewallFailedStart() {
-    var proc = Audio.AudioService.firewallProcess
-    check(proc !== null && proc !== undefined, "firewall process lives on AudioService singleton")
-    if (!proc) {
-      shell.volumeSink()
-      return
-    }
-    Audio.AudioService.firewallState = ""
-    Audio.AudioService.firewallMessage = ""
-    proc.pending = true
-    proc.command = ["/nonexistent/foamy-audio-ufw-helper"]
-    proc.running = true
-    wait.waitFor(function () {
-      return !Audio.AudioService.firewallBusy && panels.itemAt(0).firewallState !== ""
-    }, 5000, function (ok) {
-      if (ok) {
-        eq(panels.itemAt(0).firewallState, "error", "failed firewall start settles to error")
-        eq(panels.itemAt(1).firewallState, "error", "second monitor panel shares firewallState")
-        eq(panels.itemAt(2).statusObject().firewall, "error", "third monitor panel status shares firewallState")
-      }
-      shell.volumeSink()
-    }, "failed firewall start settles")
   }
 
   // tests/runtime.py compares the name with the number of runs the fake

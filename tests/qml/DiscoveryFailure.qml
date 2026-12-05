@@ -40,7 +40,24 @@ ShellRoot {
     service.stopAirplayDiscovery(null, true)
     until(function () {
       return !service.airplayBusy && service.airplayScanState === "error"
-    }, done, "failed stop launch settles")
+    }, Quickshell.env("FOAMY_MODE") === "missing" ? failedHelpLaunch : done, "failed stop launch settles")
+  }
+  // The firewall help and Copy also run under `timeout`. Without it on PATH
+  // ("missing") neither can start and there is no exit: both must still end,
+  // as failures.
+  function failedHelpLaunch() {
+    service.openFirewallHelp()
+    until(function () {
+      return !service.firewallHelpBusy && service.firewallHelpState === "error"
+    }, function () {
+      service.copyText("text")
+      until(function () {
+        return service.copyFailed && service.copiedText === ""
+      }, function () {
+        service.closeFirewallHelp()
+        done()
+      }, "a copy that cannot start settles as failed")
+    }, "a firewall help that cannot start settles as an error")
   }
   function retryScan() {
     if (service.sinkAvailabilityLoaded || service.sourceAvailability.speaker !== undefined) {

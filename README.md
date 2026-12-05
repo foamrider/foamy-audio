@@ -13,10 +13,10 @@ omarchy plugin add https://github.com/foamrider/foamy-audio.git --enable
 ```
 
 Remove the stock audio widget from the bar when replacing it. Requires
-Omarchy 4.5.
+Omarchy 4.5 or 4.6.
 
 Requires PipeWire (with `pipewire-pulse` for `pactl`). AirPlay, the firewall
-check and the microphone meter for non-stereo inputs run a bundled static
+command in Troubleshooting and the microphone meter for non-stereo inputs run a bundled static
 helper, `bin/<arch>/foamy-audio-helper`, for x86_64 and aarch64; on other
 CPUs they say the helper isn't available.
 
@@ -25,7 +25,8 @@ Optional:
 - AirPlay: `pipewire-zeroconf` (RAOP discovery) and `avahi` (`avahi-browse`).
 - Microphone level for non-stereo inputs (mono, Pro Audio AUX): `pw-record`,
   part of `pipewire`.
-- AirPlay firewall rules: `ufw`, `polkit` (`pkexec`) and `iproute2` (`ip`).
+- The firewall command in Troubleshooting: `iproute2` (`ip`) to find the
+  speakers' network, and `wl-clipboard` (`wl-copy`) for Copy.
 
 ## Use
 
@@ -59,25 +60,61 @@ Open the cog (or press `s`).
 
 - **Show percentage in the bar** (on by default). Saved to the widget's entry
   in Omarchy's `shell.json`.
-- **AirPlay firewall.** PipeWire receives timing and control traffic from each
-  speaker on UDP 6001–6002, so a firewall can allow discovery and selection
-  while blocking sound. **Verify** reads the live UFW rules and checks that
-  each speaker found can reach those ports. **Apply** adds one rule per
-  network the speakers are on:
-  `ufw allow in on <interface> proto udp from <subnet> to any port 6001:6002`
-  (the speaker's own address if it is routed). The ports stay closed on any
-  other network. **Remove** deletes the rules Foamy Audio added, and the
-  unrestricted `6001:6002/udp` rule of version 1.0 when Verify found it.
-  When status includes rule comments, Verify reads `ufw show added` to
-  identify each complete comment and confirm any legacy rule. Verify reports
-  an error if the reports disagree or a rule boundary is ambiguous.
-  Applied rules are recorded in `$XDG_STATE_HOME/foamy-audio/firewall.json`.
-  If a firewall change is interrupted, Apply and Remove wait for the earlier
-  writer to finish. If the wait times out, retry the action once it finishes.
-  Each action asks for administrator authorization through Polkit (Remove
-  once per rule). Only `/usr/bin/ufw` is elevated, with arguments the plugin
-  builds. It does not enable an inactive firewall, and it covers UFW only, not
-  other firewalls or router rules.
+- **Troubleshooting → An AirPlay speaker connects but stays silent.** See
+  below.
+
+### An AirPlay speaker connects but stays silent
+
+PipeWire receives timing and control traffic from each speaker on UDP ports
+6001–6002. A firewall can allow discovery and selection and still block that
+traffic. Foamy Audio does not read or change the firewall and never asks for
+administrator rights. If you use UFW, run this in a terminal, once per
+network your speakers are on:
+
+```sh
+sudo ufw allow in on <interface> proto udp from <network> to any port 6001:6002 comment 'Foamy Audio AirPlay'
+```
+
+**Settings → Troubleshooting** shows the command with the interface and
+network of the speakers found, with **Copy**. Speakers are looked for while
+the panel is open. The network is the most specific local network that holds
+the speaker, or the speaker's own address if it is routed. For another
+firewall, allow the same traffic with its own tools.
+
+### Upgrading from 1.2.5 or earlier
+
+Versions up to 1.2.5 added UFW rules themselves and asked for administrator
+rights. Version 1.3.0 does not.
+
+- The rules stay in UFW until you delete them. A rule that is still there
+  still lets the speakers in, so deleting it is optional.
+- Troubleshooting lists the recorded rules: one delete command for each rule
+  in `$XDG_STATE_HOME/foamy-audio/firewall.json`. The list does not show
+  whether a rule is still in UFW. A file with content that the earlier
+  versions never wrote, or with more than 256 rules, is reported as not
+  valid and is never deleted; open the file to see its rules.
+- **Forget** deletes the displayed version of the list. It keeps the lock
+  used by earlier versions (`firewall.json.lock`) and checks for edits even
+  from programs that ignore that lock. If an editor has the file open for
+  writing, finish the edit, close the file and check the list again.
+- If an editor saves a second file during recovery, its save stays at
+  `firewall.json`. The helper reports the exact path of the retained file
+  in `.firewall-forget/` beside that list. An interrupted Forget can also
+  leave a file there. After the helper exits, review the
+  retained file and move it outside the recovery folder before retrying. Forget needs a filesystem that supports Linux read leases and no-replace renames. Later Forget
+  requests preserve that file. The empty lock file can be removed once no
+  earlier version is installed.
+- For a network that has a recorded rule, the command above carries that
+  rule's comment (`Foamy Audio AirPlay uid <uid>`). UFW would otherwise
+  change the comment of the existing rule, and the listed delete command
+  would no longer match.
+- Version 1.0 added one wider rule that is not in the list. Delete it with:
+
+  ```sh
+  sudo ufw delete allow 6001:6002/udp comment 'Foamy Audio AirPlay'
+  ```
+
+- `omarchy-shell foamy.audio status` no longer has the `firewall` key.
 
 Microphone metering uses Quickshell for stereo inputs. Other channel layouts
 use `pw-record` with the input's channel map (8 kHz for inputs with more than
@@ -143,8 +180,7 @@ binaries match the release, and `omarchy plugin update` still applies.
 
 ## Remove
 
-Select a local output (untick all AirPlay speakers), and use **Settings →
-AirPlay firewall → Remove** if you applied rules, then:
+Select a local output (untick all AirPlay speakers), then:
 
 ```sh
 omarchy plugin remove foamy.audio
@@ -152,7 +188,9 @@ omarchy plugin remove foamy.audio
 
 Restore the stock audio widget through the bar settings if needed. Device
 volumes and selections stay as last set. Removing the plugin does not
-uninstall PipeWire, Avahi or other packages.
+uninstall PipeWire, Avahi or other packages, and it does not delete UFW
+rules: delete those with the commands under
+[An AirPlay speaker connects but stays silent](#an-airplay-speaker-connects-but-stays-silent).
 
 ## Development
 
@@ -182,9 +220,11 @@ kit/native/build-native.sh . --verify # clean rebuild is byte-identical
 
 Run cargo yourself only with `CARGO_TARGET_DIR` outside the plugin (e.g.
 `~/.cache/foamy-native/foamy-audio`): the shell hot-reloads plugin folders.
-The tests only ever run fake `pactl`, `avahi-browse`, `ip` and `pw-record`;
-`/usr/bin/pkexec`, `/usr/bin/ufw` and the RAOP module directory are replaced
-by fakes inside a private user and mount namespace.
+The tests only ever run fake `pactl`, `avahi-browse`, `ip`, `pw-record` and
+`wl-copy`. The RAOP module directory is replaced by a fake inside a private
+user and mount namespace. In the same kind of namespace `pkexec`, `sudo`,
+`ufw` and the other elevation and firewall tools are replaced by traps: a
+test fails if the helper calls one.
 
 `preview/Preview.qml` holds mock states for the kit's screenshot harness.
 

@@ -55,6 +55,18 @@ function isUntypedSource(node, sourceAvailability) {
   return name !== "" && !!sourceAvailability && Object.prototype.hasOwnProperty.call(sourceAvailability, name)
 }
 
+// Only a confirmed unplugged device is hidden. Keep the current input
+// selectable even if PipeWire omits it or reports its port unplugged.
+function availableDevices(candidates, availability, current) {
+  var list = []
+  for (var i = 0; i < candidates.length; i++) {
+    var name = candidates[i] && candidates[i].name
+    if (!name || availability[String(name)] !== false) list.push(candidates[i])
+  }
+  if (current && list.indexOf(current) < 0) list.unshift(current)
+  return list
+}
+
 // The meter helper's argv after its tool name. A PipeWire node name is chosen
 // by whichever client created the node and may start with "-"; after "--" the
 // helper takes it as the capture target, never as one of its own options.
@@ -82,6 +94,158 @@ function parseSinkAvailability(raw) {
     if (parts.length >= 2) next[parts[0]] = parts[1] !== "0"
   }
   return next
+}
+
+// The helper's `firewall-help` replies, checked before Settings shows them.
+// A command is text the user copies into a terminal: one bounded line of
+// exactly the form the helper documents (native/src/main.rs), nothing else.
+// The allow list holds only allow commands and the record only delete
+// commands, each for the interface and network its own entry names.
+var FIREWALL_RULE = "allow in on ([A-Za-z0-9_.-]{1,15}) proto udp from ([0-9a-f.:]{2,45}/[0-9]{1,3}) to any port 6001:6002 comment '(Foamy Audio AirPlay(?: uid [0-9]{1,10})?)'"
+var FIREWALL_ALLOW = "sudo ufw "
+var FIREWALL_DELETE = "sudo ufw delete "
+var FIREWALL_COMMENT = "Foamy Audio AirPlay"
+var FIREWALL_MAX_COMMANDS = 256
+var FIREWALL_REVISION = /^[0-9a-f-]{1,40}$/
+
+// Dotted IPv4: four numbers 0 to 255 without leading zeros.
+function firewallIpv4(text) {
+  var parts = text.split(".")
+  if (parts.length !== 4) return false
+  for (var i = 0; i < 4; i++)
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(parts[i]) || Number(parts[i]) > 255) return false
+  return true
+}
+
+// IPv6 in lower case: eight groups, or fewer around one "::"; the last two
+// groups may be a dotted IPv4 address.
+function firewallIpv6(text) {
+  var sides = text.split("::")
+  if (sides.length > 2) return false
+  var groups = 0
+  for (var i = 0; i < sides.length; i++) {
+    if (sides[i] === "") {
+      if (sides.length === 1) return false
+      continue
+    }
+    var fields = sides[i].split(":")
+    for (var j = 0; j < fields.length; j++) {
+      var last = i === sides.length - 1 && j === fields.length - 1
+      if (last && fields[j].indexOf(".") >= 0) {
+        if (!firewallIpv4(fields[j])) return false
+        groups += 2
+      } else if (/^[0-9a-f]{1,4}$/.test(fields[j])) {
+        groups++
+      } else {
+        return false
+      }
+    }
+  }
+  return sides.length === 2 ? groups <= 7 : groups === 8
+}
+
+// Whether `text` is address/prefix: a well-formed address and a prefix its
+// family has, from `least` up (0 is every address).
+function firewallNetwork(text, least) {
+  var parts = text.split("/")
+  if (parts.length !== 2 || !/^(?:0|[1-9][0-9]{0,2})$/.test(parts[1])) return false
+  var prefix = Number(parts[1])
+  if (prefix < least) return false
+  if (firewallIpv4(parts[0])) return prefix <= 32
+  return firewallIpv6(parts[0]) && prefix <= 128
+}
+
+// The rules of a list of {interface, network, command} entries, each as
+// {command, scope, comment}, or null when one entry's command is not `start`
+// (FIREWALL_ALLOW or FIREWALL_DELETE) and the rule, and nothing else, or its
+// network has a prefix below `least`.
+function firewallRules(list, start, least) {
+  if (!Array.isArray(list) || list.length > FIREWALL_MAX_COMMANDS) return null
+  var form = new RegExp("^" + start + FIREWALL_RULE + "$")
+  var rules = []
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    var command = entry ? entry.command : null
+    var match = typeof command === "string" ? form.exec(command) : null
+    if (!match || match[1] !== entry.interface || match[2] !== entry.network || !firewallNetwork(match[2], least)) return null
+    rules.push({
+      command: command,
+      scope: match[1] + " " + match[2],
+      comment: match[3]
+    })
+  }
+  return rules
+}
+
+function firewallTexts(rules) {
+  return rules.map(function (rule) {
+    return rule.command
+  })
+}
+
+// { state: "ok" | "nopeers" | "error", commands, recordState: "none" |
+// "rules" | "invalid", recordCommands, recordRevision, recordPath, details },
+// or null for a reply that is not one.
+function parseFirewallHelp(raw) {
+  var reply
+  try {
+    reply = JSON.parse(String(raw || ""))
+  } catch (error) {
+    return null
+  }
+  var record = reply ? reply.record : null
+  if (!record || ["ok", "nopeers", "error"].indexOf(reply.state) < 0 || ["none", "rules", "invalid"].indexOf(record.state) < 0) return null
+  // A suggestion never lets every address in. An old record may hold such a
+  // rule, and its delete command must still show.
+  var allowed = firewallRules(reply.commands, FIREWALL_ALLOW, 1)
+  var recorded = firewallRules(record.commands, FIREWALL_DELETE, 0)
+  if (!allowed || !recorded) return null
+  if ((reply.state === "ok") !== (allowed.length > 0) || (record.state === "rules") !== (recorded.length > 0)) return null
+  // An allow command has the comment of the first recorded rule for its
+  // interface and network, or the plain comment when the record has no such
+  // rule. With another comment UFW would change the comment of the existing
+  // rule, and the recorded delete command would no longer match.
+  for (var i = 0; i < allowed.length; i++) {
+    var expected = FIREWALL_COMMENT
+    for (var j = 0; j < recorded.length; j++)
+      if (recorded[j].scope === allowed[i].scope) {
+        expected = recorded[j].comment
+        break
+      }
+    if (allowed[i].comment !== expected) return null
+  }
+  // Forget names the record by its revision: rules without one cannot be forgotten.
+  var revision = typeof record.revision === "string" ? record.revision : ""
+  if (record.state === "rules" && !FIREWALL_REVISION.test(revision)) return null
+  var path = typeof record.path === "string" && record.path.length <= 4096 ? record.path.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ") : ""
+  var recovery = record.recoveryPath
+  if (recovery !== undefined && (typeof recovery !== "string" || recovery.charAt(0) !== "/" || recovery.length > 4096))
+    return null
+  var details = [reply.details, record.details].filter(function (text) {
+    return typeof text === "string" && text !== ""
+  })
+  return {
+    state: reply.state,
+    commands: firewallTexts(allowed),
+    recordState: record.state,
+    recordCommands: firewallTexts(recorded),
+    recordRevision: record.state === "rules" ? revision : "",
+    recordPath: path,
+    recordRecoveryPath: recovery ? recovery.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, " ") : "",
+    details: details.join("; ").slice(0, 2000)
+  }
+}
+
+// What `firewall-help --forget` did: "forgotten" or "none" (no record is
+// left), "changed" (the record is not the one shown; it stays), or "" for a
+// failure or a reply that is not one.
+function firewallForgetResult(raw) {
+  try {
+    var reply = JSON.parse(String(raw || ""))
+    return reply && ["forgotten", "none", "changed"].indexOf(reply.state) >= 0 ? reply.state : ""
+  } catch (error) {
+    return ""
+  }
 }
 
 function friendlyDeviceLabel(text) {
@@ -382,9 +546,12 @@ if (typeof module !== "undefined") {
     rowSnapshot: rowSnapshot,
     nodeFor: nodeFor,
     isUntypedSource: isUntypedSource,
+    availableDevices: availableDevices,
     microphonePeakArgs: microphonePeakArgs,
     inputDefaultCommand: inputDefaultCommand,
     parseSinkAvailability: parseSinkAvailability,
+    parseFirewallHelp: parseFirewallHelp,
+    firewallForgetResult: firewallForgetResult,
     friendlyDeviceLabel: friendlyDeviceLabel,
     nodeProps: nodeProps,
     normalizedBluetoothAddress: normalizedBluetoothAddress,
