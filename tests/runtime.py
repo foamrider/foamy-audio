@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Load Foamy Audio offscreen on Omarchy 4.5
+"""Load Foamy Audio offscreen on the selected Omarchy shell
 with the foamy-kit harness: isolated HOME/XDG/runtime dirs, no Wayland or
-Hyprland, no PipeWire or Pulse reachable. Checks tests/qml/Runtime.qml plus
+Hyprland, and no access to desktop audio. Checks tests/qml/Runtime.qml plus
 the leader's IPC handler (`settings`, `close`, `status` through `qs ipc call`)
 once the scene logged FOAMY READY.
 
@@ -10,13 +10,11 @@ pw-record, pw-link, wpctl and the omarchy-audio-* scripts) are logging fakes
 that fail like an unreachable server. The harness isolates the rest: no
 Omarchy bin directory or $APPDIR on PATH or LD_LIBRARY_PATH, every other
 omarchy command a logging stub (the test fails if one ran), PULSE_SERVER and
-PIPEWIRE_REMOTE at dead sockets. So the live PipeWire graph, its modules and
-the microphone stay out of reach even when the caller's environment names a
-server.
+PIPEWIRE_REMOTE at dead sockets. The live source availability case points
+PIPEWIRE_REMOTE at a private daemon with two synthetic microphones.
 
 FOAMY_KIT (default ~/GitHub/Personal/foamy-kit) provides the harness.
-The host is Omarchy 4.5: FOAMY_HOST_45, else $OMARCHY_TEST_ROOT/shell, else
-the installed /usr/share/omarchy/shell."""
+The kit selects the configured test shell or the installed Omarchy release."""
 
 import json
 import os
@@ -30,10 +28,6 @@ KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"
 if not (KIT / "preview/harness.py").exists():
     print(f"SKIP: foamy-kit harness not found at {KIT} (set FOAMY_KIT)")
     raise SystemExit(0)
-# Set before the harness reads its hosts.
-if not os.environ.get("FOAMY_HOST_45"):
-    _root = os.environ.get("OMARCHY_TEST_ROOT")
-    os.environ["FOAMY_HOST_45"] = str(Path(_root) / "shell") if _root else "/usr/share/omarchy/shell"
 sys.path.insert(0, str(KIT / "preview"))
 # `python3 -I` leaves this script's directory off sys.path.
 sys.path.insert(0, str(PLUGIN / "tests"))
@@ -207,7 +201,7 @@ def run(host, lang):
     if r.host_commands():
         failures.append(f"FOAMY FAIL host commands ran without a fake: {r.host_commands()}")
     ok = "FOAMY DONE" in log and not failures
-    print(f"{'PASS' if ok else 'FAIL'} runtime {host} {lang}: {result}; ipc from the leader")
+    print(f"{'PASS' if ok else 'FAIL'} runtime {r.host_name} {lang}: {result}; ipc from the leader")
     if not ok:
         print("\n".join("    " + line for line in (failures or log.splitlines()[-40:])))
     else:
@@ -230,7 +224,7 @@ esac
 def run_leftover():
     """Discovery a crashed shell left running stops only under a local output."""
     r = harness.Run(
-        "4.5",
+        harness.test_host(),
         (PLUGIN / "tests/qml/Leftover.qml").read_text(),
         plugin=None,
         prefix="fa-lo-",
@@ -498,7 +492,7 @@ BRIGHT_ACCENT = PLUGIN / "tests/themes/bright-accent.toml"
 def run_muted_mic(theme):
     """tests/qml/MutedMic.qml: the muted microphone's icon reads on the hero band."""
     r = harness.Run(
-        "4.5",
+        harness.test_host(),
         (PLUGIN / "tests/qml/MutedMic.qml").read_text(),
         plugin=PLUGIN,
         theme=theme,
@@ -524,7 +518,7 @@ def run_muted_mic(theme):
 def run_helper(mode):
     """tests/qml/Helper.qml: the helper protocol, or (nohelper) no helper for this CPU."""
     r = harness.Run(
-        "4.5",
+        harness.test_host(),
         (PLUGIN / "tests/qml/Helper.qml").read_text(),
         plugin=None,
         # The error texts are checked in a dark theme with a dim red (2.70:1
@@ -593,7 +587,9 @@ esac
         fakes["timeout"] = (
             '#!/bin/sh\nif [ "$2" = 125s ]; then shift 2; exec /usr/bin/timeout -k 1s 0.1s "$@"; fi\nexec /usr/bin/timeout "$@"\n'
         )
-    r = harness.Run("4.5", (PLUGIN / "tests/qml/DiscoveryFailure.qml").read_text(), fakebin=fakes, plugin=None)
+    r = harness.Run(
+        harness.test_host(), (PLUGIN / "tests/qml/DiscoveryFailure.qml").read_text(), fakebin=fakes, plugin=None
+    )
     plugin = hostenv.fake_helper_plugin(PLUGIN, r.base / "plugin-copy", "foamy-audio-helper", helper)
     (r.root / "plugin").symlink_to(plugin, target_is_directory=True)
     r.env["FOAMY_MODE"] = mode
@@ -615,10 +611,89 @@ esac
     return ok
 
 
+# `omarchy-audio-sink-availability sources` for tests/qml/SourceAvailability.qml,
+# by its run: the headset unplugged, an empty listing, both unplugged,
+# plugged in. The sink listing is empty.
+SOURCE_AVAILABILITY = f"""#!/bin/sh
+printf '%s\\n' "${{0##*/}} $*" >> "$FOAMY_OUT/calls.log"
+{NOTE_PARENT}
+[ "$1" = sources ] || exit 0
+case $(grep -c '^omarchy-audio-sink-availability sources' "$FOAMY_OUT/calls.log") in
+  1) printf 'alsa_input.headset\\t0\\nalsa_input.usb\\t1\\n' ;;
+  2) ;;
+  3) printf 'alsa_input.headset\\t0\\nalsa_input.usb\\t0\\n' ;;
+  *) printf 'alsa_input.headset\\t1\\nalsa_input.usb\\t1\\n' ;;
+esac
+"""
+
+
+# Only null nodes and default-source metadata. No hardware monitors or session manager.
+MICROPHONES = """context.properties = { core.daemon = true core.name = pipewire-0 }
+context.spa-libs = { support.* = support/libspa-support }
+context.modules = [
+ { name = libpipewire-module-protocol-native }
+ { name = libpipewire-module-spa-node-factory }
+ { name = libpipewire-module-metadata }
+ { name = libpipewire-module-access args = { access.socket = { pipewire-0 = unrestricted } } }
+]
+context.objects = [
+ { factory = spa-node-factory args = { factory.name = support.null-audio-sink media.class = Audio/Source node.name = alsa_input.headset } }
+ { factory = spa-node-factory args = { factory.name = support.null-audio-sink media.class = Audio/Source node.name = alsa_input.usb } }
+ { factory = metadata args = { metadata.name = default metadata.values = [
+    { key = default.audio.source type = "Spa:String:JSON" value = { "name": "alsa_input.usb" } }
+ ] } }
+]
+"""
+
+
+def run_source_availability(mode="cache"):
+    """Exercise the service's live and cached microphone lists across port changes."""
+    r = harness.Run(
+        harness.test_host(),
+        (PLUGIN / "tests/qml/SourceAvailability.qml").read_text(),
+        plugin=PLUGIN,
+        prefix="fa-sa-",
+        fakebin=fakebin(**{"omarchy-audio-sink-availability": SOURCE_AVAILABILITY}),
+    )
+    r.env["FOAMY_SOURCE_MODE"] = mode
+    if mode == "live":
+        config = r.base / "microphones.conf"
+        config.write_text(MICROPHONES)
+        socket = Path(r.env["XDG_RUNTIME_DIR"]) / "pipewire-0"
+        r.env["PIPEWIRE_REMOTE"] = str(socket)
+        # The daemon reads only this config and uses the harness's private socket directory.
+        daemon_env = {key: r.env[key] for key in ("HOME", "XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR")}
+        daemon_env["PIPEWIRE_CONFIG_DIR"] = str(r.base)
+        with hostenv.ProcessGroup(["/usr/bin/pipewire", "-c", config.name], env=daemon_env) as server:
+            if not harness.wait_for(socket.is_socket, 5, stop=lambda: server.exit_status() is not None):
+                r.cleanup()
+                print("FAIL private PipeWire did not start")
+                return False
+            r.run(60)
+    else:
+        r.run(60)
+    failures = r.failures() + elevated(r)
+    if r.host_commands():
+        failures.append(f"FOAMY FAIL host commands ran without a fake: {r.host_commands()}")
+    result = next(
+        (line.split("FOAMY RESULT ", 1)[1] for line in r.log.splitlines() if "FOAMY RESULT" in line), "no result"
+    )
+    ok = "FOAMY DONE" in r.log and not failures
+    print(f"{'PASS' if ok else 'FAIL'} runtime source availability ({mode}): {result}")
+    if not ok:
+        print("\n".join("    " + line for line in (failures or r.log.splitlines()[-40:])))
+    else:
+        r.cleanup()
+    return ok
+
+
 if __name__ == "__main__":
-    cases = [("4.5", "en"), ("4.5", "no"), ("4.5", "ar")]
+    host = harness.test_host()
+    cases = [(host, "en"), (host, "no"), (host, "ar")]
     results = [run(host, lang) for host, lang in cases] + [
         run_leftover(),
+        run_source_availability("cache"),
+        run_source_availability("live"),
         run_discovery_failure("nonzero"),
         run_discovery_failure("missing"),
         run_discovery_failure("timeout"),

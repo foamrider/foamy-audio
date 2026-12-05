@@ -152,15 +152,12 @@ Singleton {
     return list
   }
 
-  readonly property var rawAudioSources: {
-    var list = candidateSources.slice()
-    if (source && list.indexOf(source) < 0)
-      list.unshift(source)
-    return list
-  }
+  readonly property var rawAudioSources: Model.availableDevices(candidateSources, sourceAvailability, source)
 
   readonly property var audioSinks: rawAudioSinks.length > 0 ? rawAudioSinks : cachedAudioSinks
-  readonly property var audioSources: rawAudioSources.length > 0 ? rawAudioSources : cachedAudioSources
+  // The cache bridges PipeWire churn; a device the newest snapshot reports
+  // unplugged is not offered from it.
+  readonly property var audioSources: rawAudioSources.length > 0 ? rawAudioSources : Model.availableDevices(cachedAudioSources, sourceAvailability, null)
   readonly property var audioStreams: {
     var list = []
     for (var i = 0; i < candidateStreams.length; i++)

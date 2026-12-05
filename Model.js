@@ -55,6 +55,18 @@ function isUntypedSource(node, sourceAvailability) {
   return name !== "" && !!sourceAvailability && Object.prototype.hasOwnProperty.call(sourceAvailability, name)
 }
 
+// Only a confirmed unplugged device is hidden. Keep the current input
+// selectable even if PipeWire omits it or reports its port unplugged.
+function availableDevices(candidates, availability, current) {
+  var list = []
+  for (var i = 0; i < candidates.length; i++) {
+    var name = candidates[i] && candidates[i].name
+    if (!name || availability[String(name)] !== false) list.push(candidates[i])
+  }
+  if (current && list.indexOf(current) < 0) list.unshift(current)
+  return list
+}
+
 // The meter helper's argv after its tool name. A PipeWire node name is chosen
 // by whichever client created the node and may start with "-"; after "--" the
 // helper takes it as the capture target, never as one of its own options.
@@ -530,6 +542,7 @@ if (typeof module !== "undefined") {
     rowSnapshot: rowSnapshot,
     nodeFor: nodeFor,
     isUntypedSource: isUntypedSource,
+    availableDevices: availableDevices,
     microphonePeakArgs: microphonePeakArgs,
     inputDefaultCommand: inputDefaultCommand,
     parseSinkAvailability: parseSinkAvailability,
