@@ -4,18 +4,13 @@ import "harness"
 import "plugin" as Audio
 import "plugin/kit"
 
-// The microphones the service offers from its cache follow the source
-// availability snapshot. No PipeWire is reachable here, so the live list is
-// empty and the service falls back to the list it cached through PipeWire
-// churn; the scene fills that cache with a headset and a USB microphone.
-// tests/runtime.py's fake `omarchy-audio-sink-availability sources` answers
-// by its run: 1 the headset unplugged, 2 an empty listing, 3 unplugged again,
-// 4 plugged in. Each run is started by raising demand again, as reopening
-// the popup does.
+// Run the same port transitions against the private PipeWire nodes and the
+// cache used during graph churn. The private server sets USB as the default.
 ShellRoot {
   id: shell
 
   readonly property var service: Audio.AudioService
+  readonly property bool live: Quickshell.env("FOAMY_SOURCE_MODE") === "live"
   property int checks: 0
   property int failures: 0
 
@@ -35,17 +30,23 @@ ShellRoot {
     property string name: "alsa_input.usb"
   }
 
-  function names() {
+  function names(nodes) {
     var list = []
-    for (var i = 0; i < service.audioSources.length; i++)
-      list.push(service.audioSources[i].name)
+    for (var i = 0; i < nodes.length; i++)
+      list.push(nodes[i].name)
+    // PipeWire can announce the two live nodes in either order.
+    if (live)
+      list.sort()
     return list.join(",")
+  }
+  function offered() {
+    return names(live ? service.rawAudioSources : service.audioSources)
   }
   function check(ok, label) {
     checks++
     if (!ok) {
       failures++
-      console.log("FOAMY FAIL source availability " + label + ": offered " + names())
+      console.log("FOAMY FAIL source availability " + label + ": offered " + offered())
     }
   }
   function done() {
@@ -75,31 +76,48 @@ ShellRoot {
   }
 
   Component.onCompleted: {
-    if (service.source || service.rawAudioSources.length !== 0) {
-      check(false, "precondition: a live source list (PipeWire reachable?)")
-      done()
-      return
+    if (live) {
+      wait.waitFor(function () {
+        return service.source && service.source.name === usb.name && names(service.candidateSources) === "alsa_input.headset,alsa_input.usb"
+      }, 8000, function (ok) {
+        check(ok, "private PipeWire exposes both microphones and USB is the default")
+        if (ok)
+          begin()
+        else
+          done()
+      }, "private microphones")
+    } else {
+      if (service.source || service.rawAudioSources.length !== 0) {
+        check(false, "cache fixture needs an empty PipeWire graph")
+        done()
+        return
+      }
+      service.cachedAudioSources = [headset, usb]
+      begin()
     }
-    service.cachedAudioSources = [headset, usb]
-    check(names() === "alsa_input.headset,alsa_input.usb", "before any snapshot both are offered")
+  }
+  function begin() {
+    check(offered() === "alsa_input.headset,alsa_input.usb", "before any snapshot both are offered")
     refresh(headsetIs(false), "unplugged", unplugged)
   }
   function unplugged() {
-    check(names() === "alsa_input.usb", "an unplugged headset is not offered from the cache")
+    check(offered() === "alsa_input.usb", "an unplugged headset is hidden")
     refresh(function () {
       return Object.keys(service.sourceAvailability).length === 0
     }, "empty listing", emptied)
   }
   function emptied() {
-    check(names() === "alsa_input.headset,alsa_input.usb", "an empty snapshot hides nothing")
-    refresh(headsetIs(false), "unplugged again", unpluggedAgain)
+    check(offered() === "alsa_input.headset,alsa_input.usb", "an empty snapshot hides nothing")
+    refresh(function () {
+      return service.sourceAvailability[headset.name] === false && service.sourceAvailability[usb.name] === false
+    }, "both unplugged", unpluggedAgain)
   }
   function unpluggedAgain() {
-    check(names() === "alsa_input.usb", "unplugged again: hidden again")
+    check(offered() === (live ? usb.name : ""), "when both ports report unplugged only the current input remains")
     refresh(headsetIs(true), "plugged in", pluggedIn)
   }
   function pluggedIn() {
-    check(names() === "alsa_input.headset,alsa_input.usb", "plugged in again: offered again")
+    check(offered() === "alsa_input.headset,alsa_input.usb", "plugged in again: offered again")
     member.demanding = false
     done()
   }
