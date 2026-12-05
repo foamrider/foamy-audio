@@ -45,17 +45,19 @@
 //! - `start`: `pactl list modules short`; a line whose second field is
 //!   `module-raop-discover` or `libpipewire-module-raop-discover` and whose
 //!   first is an integer is a discovery module. The remembered `moduleId` if
-//!   listed (its `owned` kept), else the first listed (`owned: false`, never
-//!   unloaded by us), else, when
+//!   listed, else the first listed, else, when
 //!   `/usr/lib/pipewire-0.3/libpipewire-module-raop-discover.so` is a file,
-//!   `pactl load-module module-raop-discover` (its stdout is the id;
-//!   `owned: true`); the state below is then saved with no peers, so a scan
-//!   that cannot run, or a helper stopped during it, leaves the module to a
-//!   later `stop`. Scan failures include `active` and `owned` so the panel
-//!   can stop the module when its popup closes. If that save fails: `pactl unload-module <id>`, and the
-//!   save's error (then `"; "` and the unload's, if it fails too). Then
+//!   `pactl load-module module-raop-discover` (its stdout is the id). The
+//!   helper never unloads a discovery module, its own included: it stays
+//!   loaded until PipeWire restarts (pipewire-pulse reuses freed module
+//!   numbers, so an unload by number could hit another client's module).
+//!   The state below is then saved with no peers, so a scan that cannot
+//!   run, or a helper stopped during it, leaves a session for a later
+//!   `stop`; if that save fails, its error (exit 1) and no session. A scan
+//!   failure replies `{"ok":false,"active":true,"error":…}` exit 1, so the
+//!   panel can end the session when its popup closes. Then
 //!   `avahi-browse -rtp _raop._tcp` (a nonzero exit is no peers). The state
-//!   becomes `{moduleId, owned, restoreId, restoreName,
+//!   becomes `{moduleId, restoreId, restoreName,
 //!   peers}` plus the remembered `groupModuleId`, `groupName` and
 //!   `selectedNames`; the reply is `{"ok":true,"error":"",…state}`.
 //!   `restoreId`/`restoreName`: the argument, else the remembered value,
@@ -76,10 +78,11 @@
 //!   `{name, hostname, address, port, vendor, model}`.
 //! - `stop`: unless `--skip-restore`, route to `--restore-name` or the
 //!   remembered `restoreName` (see routing); remove our group, then the
-//!   pending groups (both below); if `owned` and the module is still
-//!   listed, `pactl unload-module <id>`.
-//!   Errors are joined with `"; "`; without errors the state file is
-//!   removed. Reply `{"ok", "error", "restoreName"}`, exit 0 or 1.
+//!   pending groups (both below); then the state file is removed. The
+//!   discovery module stays loaded. Reply `{"ok", "error", "restoreName"}`,
+//!   exit 0, or 1 when the state file cannot be removed.
+//!   A record from 1.3.0 or earlier also has a boolean `owned`; it is read
+//!   and dropped.
 //! - `status`: `{"ok":true,"active":<remembered moduleId is listed>,
 //!   "error":"",…state}`; a remembered session that is not active is
 //!   removed (state file deleted). Listing failed: `{"ok":false,
