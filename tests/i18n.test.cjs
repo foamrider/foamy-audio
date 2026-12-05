@@ -82,7 +82,6 @@ const rust = name => fs.readFileSync(path.join(root, 'native/src', name), 'utf8'
 scanned('airplay.rs', rust('airplay.rs'), ['(?:last_line\\(&result, |refuse\\(|failed_after_routing\\(\\s*|"error": )'], [
   'Could not inspect PipeWire modules',
   'PipeWire returned an invalid AirPlay module id',
-  'Could not stop AirPlay discovery',
   'Output changed, but an earlier AirPlay group could not be removed.',
   'Output changed, but the AirPlay session could not be saved.',
 ]);

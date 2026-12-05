@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import "harness"
 import "plugin" as Audio
 import "plugin/kit"
@@ -28,10 +29,41 @@ ShellRoot {
     console.log("FOAMY DONE")
     Qt.quit()
   }
+  FileView {
+    id: releaseGate
+    path: Quickshell.env("FOAMY_OUT") + "/release"
+  }
   Component.onCompleted: {
     // Force singleton creation before joining demand.
     service.resolveVolumeSink()
     member.demanding = true
+    if (Quickshell.env("FOAMY_MODE") === "interrupted-close") {
+      until(function () {
+        return service.airplayScanState === "error"
+      }, function () {
+        member.demanding = false
+        until(function () {
+          return !service.wanted
+        }, function () {
+          releaseGate.setText("closed")
+          until(function () {
+            return !service.airplayBusy && service.airplayScanState === "idle" && !service.airplayDiscoveryActive
+          }, done, "late recovery ends the session when the popup already closed")
+        }, "popup releases demand before the recovery reply")
+      }, "scan interrupted while the recovery reply is held")
+      return
+    }
+    if (Quickshell.env("FOAMY_MODE") === "interrupted") {
+      until(function () {
+        return !service.airplayBusy && service.airplayDiscoveryActive && service.airplayScanState === "error" && service.airplayError !== ""
+      }, function () {
+        member.demanding = false
+        until(function () {
+          return !service.wanted && !service.airplayDiscoveryActive && !service.airplayBusy
+        }, done, "closing ends the session recovered after an interrupted scan")
+      }, "status recovers the saved session and preserves the scan error")
+      return
+    }
     until(function () {
       return !service.airplayBusy && service.airplayScanState === "error" && !service.airplayDiscoveryActive
     }, commandFailure ? failedStopLaunch : retryScan, "failed start settles without accepting a success payload")

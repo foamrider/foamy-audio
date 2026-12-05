@@ -332,7 +332,7 @@ case "$1 $2" in
   "airplay status") echo '{"ok":true,"active":false,"error":""}' ;;
   "airplay start")
     if [ ! -e "$FOAMY_OUT/started" ]; then : > "$FOAMY_OUT/started"; hold start || held start; fi
-    echo '{"ok":true,"error":"","moduleId":7,"owned":true,"peers":[{"name":"Kitchen","address":"192.0.2.39"},{"name":"Hall","address":"192.0.2.40"}]}' ;;
+    echo '{"ok":true,"error":"","moduleId":7,"peers":[{"name":"Kitchen","address":"192.0.2.39"},{"name":"Hall","address":"192.0.2.40"}]}' ;;
   "airplay stop") echo '{"ok":true,"error":"","restoreName":""}' ;;
   "airplay select")
     # Speakers follow "--"; the local output follows --local-name.
@@ -564,12 +564,29 @@ def run_helper(mode):
 
 def run_discovery_failure(mode):
     helper = """#!/bin/sh
+if [ "$FOAMY_MODE" = interrupted ] || [ "$FOAMY_MODE" = interrupted-close ]; then
+  case "$2" in
+    status)
+      if [ -e "$FOAMY_OUT/session" ]; then
+        echo status >> "$FOAMY_OUT/attempts"
+        if [ "$FOAMY_MODE" = interrupted-close ]; then
+          while [ ! -s "$FOAMY_OUT/release" ]; do sleep 0.02; done
+        fi
+        echo '{"ok":true,"active":true}'
+      else
+        echo '{"ok":true,"active":false}'
+      fi ;;
+    start) echo start >> "$FOAMY_OUT/attempts"; touch "$FOAMY_OUT/session"; exit 1 ;;
+    stop) echo stop >> "$FOAMY_OUT/attempts"; rm "$FOAMY_OUT/session"; echo '{"ok":true}' ;;
+  esac
+  exit 0
+fi
 if [ "$FOAMY_MODE" = timeout ] && [ "$2" != status ]; then exec /usr/bin/sleep 30; fi
 case "$2" in
   status) echo '{"ok":true,"active":false}' ;;
   start)
     if [ -e "$FOAMY_OUT/started" ]; then
-      echo '{"ok":false,"active":true,"owned":true,"error":"scan failed"}'
+      echo '{"ok":false,"active":true,"error":"scan failed"}'
     else
       : > "$FOAMY_OUT/started"
       echo '{"ok":true}'
@@ -603,6 +620,10 @@ esac
         r.env["PATH"] = f"{stub}:{r.base / 'host-bin'}"
     r.run(20)
     errors = r.failures() + r.host_commands() + elevated(r)
+    if mode.startswith("interrupted") and (
+        lines(r.out / "attempts") != ["start", "status", "stop"] or (r.out / "session").exists()
+    ):
+        errors.append("interrupted scan was repeated or its session survived closing the popup")
     if mode == "nonzero" and r.log.count("availability reply exceeded 65536 bytes") < 2:
         errors.append("sink or source availability overflow went unreported")
     ok = r.ok and not errors
@@ -696,6 +717,8 @@ if __name__ == "__main__":
         run_leftover(),
         run_source_availability("cache"),
         run_source_availability("live"),
+        run_discovery_failure("interrupted"),
+        run_discovery_failure("interrupted-close"),
         run_discovery_failure("nonzero"),
         run_discovery_failure("missing"),
         run_discovery_failure("timeout"),
