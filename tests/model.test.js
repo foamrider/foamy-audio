@@ -135,6 +135,27 @@ test("untyped sources", () => {
   assert.equal(Model.isUntypedSource({ name: "other", isSink: false, isStream: false }, availability), false)
 })
 
+test("unplugged microphones stay out of the list; the current one, unknown names and an empty snapshot stay", () => {
+  const builtin = { name: "alsa_input.builtin" }
+  const headset = { name: "alsa_input.headset" }
+  const virtual = { name: "easyeffects_source" }
+  const nameless = { name: "" }
+  const all = [builtin, headset, virtual]
+  // [label, candidates, snapshot, current device, expected list]
+  for (const [label, candidates, snapshot, current, expected] of [
+    ["unplugged headset hidden", all, { "alsa_input.builtin": true, "alsa_input.headset": false }, builtin, [builtin, virtual]],
+    ["the current device stays, first, when unplugged", all, { "alsa_input.headset": false }, headset, [headset, builtin, virtual]],
+    ["the current device outside the candidates comes first", [builtin, headset], { "alsa_input.headset": false }, virtual, [virtual, builtin]],
+    ["a snapshot not loaded yet hides nothing", all, {}, null, all],
+    ["names the snapshot does not list stay", all, { other: false }, null, all],
+    ["plugged in again: shown again", all, { "alsa_input.headset": true }, null, all],
+    ["a nameless node is never hidden", [nameless, headset], { "": false, "alsa_input.headset": false }, null, [nameless]],
+    ["the cache, with nothing current: an unplugged device is not offered", [headset, builtin], { "alsa_input.headset": false }, null, [builtin]],
+    ["the cache, every device unplugged: nothing offered", [headset], { "alsa_input.headset": false }, null, []],
+  ])
+    assert.deepEqual(Model.availableDevices(candidates, snapshot, current), expected, label)
+})
+
 test("app labels follow the matching media player (Arrays and Quickshell list wrappers)", () => {
   const sp = { identity: "Spotify", desktopEntry: "spotify", isPlaying: true, canPlay: true }
   const ff = { identity: "Mozilla Firefox", desktopEntry: "firefox", isPlaying: true, canPlay: true }

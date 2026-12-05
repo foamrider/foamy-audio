@@ -615,10 +615,51 @@ esac
     return ok
 
 
+# `omarchy-audio-sink-availability sources` for tests/qml/SourceAvailability.qml,
+# by its run: the headset unplugged, an empty listing, unplugged again,
+# plugged in. The sink listing is empty.
+SOURCE_AVAILABILITY = f"""#!/bin/sh
+printf '%s\\n' "${{0##*/}} $*" >> "$FOAMY_OUT/calls.log"
+{NOTE_PARENT}
+[ "$1" = sources ] || exit 0
+case $(grep -c '^omarchy-audio-sink-availability sources' "$FOAMY_OUT/calls.log") in
+  1 | 3) printf 'alsa_input.headset\\t0\\nalsa_input.usb\\t1\\n' ;;
+  2) ;;
+  *) printf 'alsa_input.headset\\t1\\nalsa_input.usb\\t1\\n' ;;
+esac
+"""
+
+
+def run_source_availability():
+    """tests/qml/SourceAvailability.qml: unplugged microphones are not offered from the cache."""
+    r = harness.Run(
+        "4.5",
+        (PLUGIN / "tests/qml/SourceAvailability.qml").read_text(),
+        plugin=PLUGIN,
+        prefix="fa-sa-",
+        fakebin=fakebin(**{"omarchy-audio-sink-availability": SOURCE_AVAILABILITY}),
+    )
+    r.run(60)
+    failures = r.failures() + elevated(r)
+    if r.host_commands():
+        failures.append(f"FOAMY FAIL host commands ran without a fake: {r.host_commands()}")
+    result = next(
+        (line.split("FOAMY RESULT ", 1)[1] for line in r.log.splitlines() if "FOAMY RESULT" in line), "no result"
+    )
+    ok = "FOAMY DONE" in r.log and not failures
+    print(f"{'PASS' if ok else 'FAIL'} runtime source availability: {result}")
+    if not ok:
+        print("\n".join("    " + line for line in (failures or r.log.splitlines()[-40:])))
+    else:
+        r.cleanup()
+    return ok
+
+
 if __name__ == "__main__":
     cases = [("4.5", "en"), ("4.5", "no"), ("4.5", "ar")]
     results = [run(host, lang) for host, lang in cases] + [
         run_leftover(),
+        run_source_availability(),
         run_discovery_failure("nonzero"),
         run_discovery_failure("missing"),
         run_discovery_failure("timeout"),
