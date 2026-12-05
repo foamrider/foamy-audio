@@ -111,6 +111,7 @@ ShellRoot {
     readonly property string firewallRecordState: "none"
     readonly property var firewallRecordCommands: []
     readonly property string firewallRecordPath: ""
+    readonly property string firewallRecordRecoveryPath: ""
     readonly property bool firewallHelpBusy: false
     readonly property bool firewallForgetting: false
     readonly property bool firewallForgetFailed: false

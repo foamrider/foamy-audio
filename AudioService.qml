@@ -776,6 +776,7 @@ Singleton {
   // Names the record whose rules show: Forget deletes only that one.
   property string firewallRecordRevision: ""
   property string firewallRecordPath: ""
+  property string firewallRecordRecoveryPath: ""
   property bool firewallForgetFailed: false
   // The entries that are open (one Settings page per monitor panel).
   property int firewallHelpViewers: 0
@@ -818,6 +819,7 @@ Singleton {
     firewallRecordCommands = help ? help.recordCommands : []
     firewallRecordRevision = help ? help.recordRevision : ""
     firewallRecordPath = help ? help.recordPath : ""
+    firewallRecordRecoveryPath = help ? help.recordRecoveryPath : ""
   }
 
   function requestFirewallHelp() {
@@ -843,7 +845,7 @@ Singleton {
 
   // After the user deleted the recorded rules: drop the record that shows.
   function forgetFirewallRules() {
-    if (firewallHelpProc.running || firewallRecordState !== "rules" || firewallRecordRevision === "")
+    if (firewallHelpProc.running || firewallRecordState !== "rules" || firewallRecordRecoveryPath !== "" || firewallRecordRevision === "")
       return
     firewallForgetFailed = false
     firewallHelpProc.begin(["firewall-help", "--forget", "--revision", firewallRecordRevision], true, firewallHelpRequest)

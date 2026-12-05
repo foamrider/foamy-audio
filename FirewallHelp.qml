@@ -221,7 +221,7 @@ Column {
         Accessible.role: Accessible.Heading
       }
       Note {
-        text: FoamyI18n.t("Earlier versions of Foamy Audio added UFW rules and recorded these. A rule that is still in UFW still lets the speakers in, so deleting it is optional. To delete a rule, run its command. Select Forget to delete this list.")
+        text: FoamyI18n.t("Earlier versions of Foamy Audio added UFW rules and recorded these. A rule that is still in UFW still lets the speakers in, so deleting it is optional. To delete a rule, run its command.")
       }
       Repeater {
         model: root.audio.firewallRecordCommands
@@ -238,7 +238,7 @@ Column {
         kind: "destructive"
         text: FoamyI18n.t("Forget")
         busy: root.audio.firewallForgetting === true
-        actionEnabled: !root.audio.firewallHelpBusy
+        actionEnabled: !root.audio.firewallHelpBusy && !root.audio.firewallRecordRecoveryPath
         onClicked: {
           root.keepKeys(this)
           root.audio.forgetFirewallRules()
@@ -248,7 +248,7 @@ Column {
     Note {
       objectName: "audioFirewallRecordError"
       visible: text !== ""
-      text: root.audio.firewallRecordState === "invalid" ? FoamyI18n.t("The list of recorded rules isn't valid, so it was left unchanged: %1", [root.audio.firewallRecordPath]) : root.audio.firewallForgetFailed ? FoamyI18n.t("Could not forget the rules. The list was left unchanged.") : ""
+      text: root.audio.firewallRecordRecoveryPath ? FoamyI18n.t("Review the retained firewall record at %1 and move it out of the recovery folder. Then reopen Firewall Help to enable Forget.", [root.audio.firewallRecordRecoveryPath]) : root.audio.firewallRecordState === "invalid" ? FoamyI18n.t("The list of recorded rules isn't valid, so it was left unchanged: %1", [root.audio.firewallRecordPath]) : root.audio.firewallForgetFailed ? FoamyI18n.t("Could not forget the rules. The list was left unchanged.") : ""
       wrapMode: Text.Wrap
       color: FoamyPalette.onSurface(FoamyPalette.error)
       Accessible.role: Accessible.AlertMessage

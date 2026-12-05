@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-audio-helper`
 
-- `bin/aarch64/foamy-audio-helper`: sha256 `aee9a8c0a48bcfcb8ab1610792a46396939987992e01e23e05b9dc33391f7f4c`
-- `bin/x86_64/foamy-audio-helper`: sha256 `83559d765bfc0415694ad4acf8645979ca5b0b3ca87da9a8488d2ccb62283142`
-- `native/native.pin`: source `bc0c1e706c6965ad7d3d98e89ea2dd083f307a4236abcc05e16bbf915eb882fa`, toolchain 1.99.1
+- `bin/aarch64/foamy-audio-helper`: sha256 `bedd9ceea307e55d89b672f93e9d1a54349162743eddbdf70939df8f30c58e78`
+- `bin/x86_64/foamy-audio-helper`: sha256 `9126fc02b606e786db46da82a1a5fbe9f21a77b1bf48b875c12882c321795c2a`
+- `native/native.pin`: source `0bd272b616b1ece475348220c39138307c74f4568f86f051f6667f318e083de7`, toolchain 1.99.1
 
 ### Crates linked into `foamy-audio-helper`
 

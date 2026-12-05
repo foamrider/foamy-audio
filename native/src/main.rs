@@ -179,17 +179,19 @@
 //!   shown. It takes the lock the earlier versions wrote the record under
 //!   (an exclusive `flock` on `<record>.lock`, an empty regular file of this
 //!   user, created when missing and never removed), waiting at most 10 s.
-//!   Under the lock the record is read again with the same checks (below)
-//!   and deleted only when its revision is REVISION and its name still is
-//!   the file that was read: `{"state":"forgotten","details":""}`. Another
-//!   revision or another file: `"changed"`, nothing deleted. No file at the
-//!   record's name: `"none"`, and no lock file is created. All three exit 0.
-//!   The lock is held by another process for the whole wait:
-//!   `{"state":"busy","details":…}` exit 1. A lock file that cannot be used
-//!   or a record that does not read or parse is left in place:
-//!   `{"state":"error","details":…}` exit 1. A program that ignores the
-//!   lock can still change the record between the last check and the
-//!   delete. `--peer` with `--forget`, `--forget` without exactly one
+//!   It captures the directory entry in a private directory with a
+//!   no-replace rename. A Linux read lease excludes existing writers while
+//!   the helper checks the captured inode and exact bytes and removes it:
+//!   `{"state":"forgotten","details":""}`. A different revision or inode:
+//!   `"changed"`. No public or retained entry: `"none"`. All three exit 0.
+//!   Lock timeout: `{"state":"busy","details":…}`, exit 1. Read, capture,
+//!   lease or removal failure: `{"state":"error","details":…}`, exit 1.
+//!   Restoration never overwrites a new public entry. If restoration fails,
+//!   details names the retained entry under `.firewall-forget/`.
+//!   A later Forget preserves this entry. If there is no public record, help
+//!   reports the retained path as `invalid` for manual recovery. A new
+//!   valid list still shows its commands, with the retained path in
+//!   `record.details`. `--peer` with `--forget`, `--forget` without exactly one
 //!   well-formed `--revision`, and `--revision` without `--forget` are usage
 //!   errors.
 //! - Scope of a peer: `ip -j route get <peer>`; the whole `dev` must match

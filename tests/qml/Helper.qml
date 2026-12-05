@@ -589,6 +589,13 @@ ShellRoot {
     eq(form.length ? form[0].command : "", FoamyI18n.t(formCommand), "no speakers: the form of the command, with placeholders")
     translated(formCommand, "the command form")
     eq(count("audioFirewallCopy"), 0, "the form is not a command to copy")
+    answer("help:retained")
+    reopenHelp("ok", retainedRecord, "the new rules and retained record are shown together")
+  }
+  function retainedRecord() {
+    eq(count("audioFirewallRecord"), 1, "the new list of rules remains visible")
+    check(recordError().indexOf("/fake/state/.firewall-forget/saved") >= 0, "the recovery notice shows where the retained file is")
+    check(!!forgetButton() && !forgetButton().actionEnabled, "Forget waits for manual recovery")
     answer("help:invalid")
     reopenHelp("ok", invalidRecord, "a reply with an invalid record ends")
   }

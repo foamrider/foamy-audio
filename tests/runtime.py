@@ -365,6 +365,7 @@ case "$1 $2" in
       held) hold help2 || held help2; echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}' ;;
       gone) hold help3 || held help3; exit 127 ;;
       crash) echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}'; exit 3 ;;
+      retained) echo '{"state":"ok","details":"","commands":[TAGGED],"record":{"state":"rules","path":"RECORD","recoveryPath":"/fake/state/.firewall-forget/saved","details":"","revision":"REVISION","commands":[DELETE]}}' ;;
       *) echo '{"state":"ok","details":"","commands":[TAGGED],"record":{"state":"rules","path":"RECORD","details":"","revision":"REVISION","commands":[DELETE]}}' ;;
     esac ;;
   *) echo '{"ok":false,"error":"fake helper: unexpected call"}'; exit 1 ;;
@@ -446,8 +447,9 @@ HELPER_CALLS = [
     HELP,
     FORGET,
     HELP,
-    # Not JSON, the same reopened after Esc on Retry, Retry, an invalid
-    # record, a lookup that never answers, a helper that crashed.
+    # Not JSON, reopened after Esc, Retry, recovery, an invalid record,
+    # a lookup that never answers, and a helper that crashed.
+    HELP,
     HELP,
     HELP,
     HELP,

@@ -218,6 +218,9 @@ function parseFirewallHelp(raw) {
   var revision = typeof record.revision === "string" ? record.revision : ""
   if (record.state === "rules" && !FIREWALL_REVISION.test(revision)) return null
   var path = typeof record.path === "string" && record.path.length <= 4096 ? record.path.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ") : ""
+  var recovery = record.recoveryPath
+  if (recovery !== undefined && (typeof recovery !== "string" || recovery.charAt(0) !== "/" || recovery.length > 4096))
+    return null
   var details = [reply.details, record.details].filter(function (text) {
     return typeof text === "string" && text !== ""
   })
@@ -228,6 +231,7 @@ function parseFirewallHelp(raw) {
     recordCommands: firewallTexts(recorded),
     recordRevision: record.state === "rules" ? revision : "",
     recordPath: path,
+    recordRecoveryPath: recovery ? recovery.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, " ") : "",
     details: details.join("; ").slice(0, 2000)
   }
 }

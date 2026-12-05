@@ -282,6 +282,7 @@ Panel {
   readonly property string firewallRecordState: AudioService.firewallRecordState
   readonly property var firewallRecordCommands: AudioService.firewallRecordCommands
   readonly property string firewallRecordPath: AudioService.firewallRecordPath
+  readonly property string firewallRecordRecoveryPath: AudioService.firewallRecordRecoveryPath
   readonly property bool firewallHelpBusy: AudioService.firewallHelpBusy
   readonly property bool firewallForgetting: AudioService.firewallForgetting
   readonly property bool firewallForgetFailed: AudioService.firewallForgetFailed

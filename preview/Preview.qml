@@ -81,6 +81,7 @@ Item {
     readonly property string firewallRecordState: helpEarlier ? "rules" : "none"
     readonly property var firewallRecordCommands: helpEarlier ? ["sudo ufw delete allow in on wlan0 proto udp from 192.168.1.0/24 to any port 6001:6002 comment 'Foamy Audio AirPlay uid 1000'", "sudo ufw delete allow in on enp0s13f0u1u4u3 proto udp from 2001:db8:85a3:8d3:1319:8a2e::/96 to any port 6001:6002 comment 'Foamy Audio AirPlay'"] : []
     readonly property string firewallRecordPath: ""
+    readonly property string firewallRecordRecoveryPath: ""
     readonly property bool firewallHelpBusy: false
     readonly property bool firewallForgetting: false
     readonly property bool firewallForgetFailed: false

@@ -15,17 +15,20 @@
 //! canonical form of a parsed network. The comment is one of two fixed forms
 //! (`RecordedRule::comment`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::net::IpAddr;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use foamy_helper::{Failure, json};
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::io::Errno;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 
@@ -374,12 +377,11 @@ fn parse_record(bytes: &[u8]) -> Result<Vec<RecordedRule>, RecordError> {
         .ok_or_else(|| RecordError::Invalid("a rule has no valid interface and network".into()))
 }
 
-/// A record as read: its open file, its rules, and the revision of its
-/// content.
+/// Keep the open file and its bounded bytes for the final identity and content checks.
 struct Record {
     file: File,
     rules: Vec<RecordedRule>,
-    revision: String,
+    bytes: Vec<u8>,
 }
 
 /// Names the content of a record, so that `--forget` deletes only the
@@ -420,11 +422,7 @@ fn read_record(path: &Path) -> Result<Option<Record>, String> {
             format!("Invalid firewall rule record ({why}): {}", path.display())
         }
     })?;
-    Ok(Some(Record {
-        file,
-        rules,
-        revision: revision(&bytes),
-    }))
+    Ok(Some(Record { file, rules, bytes }))
 }
 
 /// The record part of the reply: the delete command of every recorded rule.
@@ -444,7 +442,7 @@ fn record_reply(path: &Path, record: &Result<Option<Record>, String>) -> Value {
                 })
                 .collect();
             let state = if commands.is_empty() { "none" } else { "rules" };
-            json!({"state": state, "path": shown, "details": "", "revision": record.revision, "commands": commands})
+            json!({"state": state, "path": shown, "details": "", "revision": revision(&record.bytes), "commands": commands})
         }
         Err(detail) => {
             json!({"state": "invalid", "path": shown, "details": detail, "revision": "", "commands": []})
@@ -510,45 +508,219 @@ fn lock_record(record: &Path, wait: Duration) -> Result<File, LockError> {
     }
 }
 
-/// Deletes the record `record` was read from, when `path` still names that
-/// file. The bytes that were validated came from its descriptor: a file put
-/// at the name meanwhile (another record renamed over it, another program's
-/// file, a symlink) was not validated and stays (`changed`). `remove_file`
-/// never follows a symlink.
-fn remove_read_record(path: &Path, record: &Record) -> Result<&'static str, String> {
-    let checked = record.file.metadata().map_err(|error| error.to_string())?;
-    let named = match std::fs::symlink_metadata(path) {
-        Ok(named) => named,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok("changed"),
-        Err(error) => return Err(format!("Cannot check {}: {error}", path.display())),
+// A single slot bounds interrupted operations. An occupied slot is never reused.
+const FORGET_DIR: &str = ".firewall-forget";
+
+fn private_dir(at: impl AsFd, path: &Path) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let private = File::from(fs::openat(at, path, flags, Mode::empty())?);
+    let meta = private.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a private Forget directory owned by this user",
+        ));
+    }
+    Ok(private)
+}
+
+fn pending_forget(path: &Path) -> Result<Option<PathBuf>, String> {
+    let dir = path.with_file_name(FORGET_DIR);
+    let failed = |e: io::Error| format!("Cannot check {}: {e}", dir.display());
+    let private = match private_dir(fs::CWD, &dir) {
+        Ok(private) => private,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e)),
     };
-    if (named.dev(), named.ino()) != (checked.dev(), checked.ino()) {
+    // At most the two dot entries and one real entry: never enumerate a user's files.
+    for entry in fs::Dir::read_from(private).map_err(|e| failed(e.into()))? {
+        let entry = entry.map_err(|e| failed(e.into()))?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            return Ok(Some(dir.join(OsStr::from_bytes(name))));
+        }
+    }
+    Ok(None)
+}
+
+fn review_retained(retained: &Path) -> String {
+    format!(
+        "Review the retained entry at {} before retrying Forget",
+        retained.display()
+    )
+}
+
+struct ForgetSlot<'a> {
+    path: &'a Path,
+    name: &'a OsStr,
+    parent: File,
+    private: File,
+    saved_name: String,
+    retained: PathBuf,
+}
+
+impl<'a> ForgetSlot<'a> {
+    fn open(path: &'a Path) -> io::Result<Self> {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent_path = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let parent = File::from(fs::open(parent_path, flags, Mode::empty())?);
+        match fs::mkdirat(&parent, FORGET_DIR, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let private = private_dir(&parent, Path::new(FORGET_DIR))?;
+        parent.sync_all()?;
+        // An editor may still save to an earlier recovery path after the user moved
+        // its contents away. Give this capture a fresh name inside the private directory.
+        let mut nonce = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let saved_name = format!("firewall-{:032x}.json", u128::from_ne_bytes(nonce));
+        let retained = parent_path.join(FORGET_DIR).join(&saved_name);
+        Ok(Self {
+            path,
+            name,
+            parent,
+            private,
+            saved_name,
+            retained,
+        })
+    }
+
+    fn capture(&self) -> Result<bool, String> {
+        match fs::renameat_with(
+            &self.parent,
+            self.name,
+            &self.private,
+            &self.saved_name,
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(Errno::EXIST) => Err(review_retained(&self.retained)),
+            Err(error) => Err(format!(
+                "Cannot move {} to {}: {error}",
+                self.path.display(),
+                self.retained.display()
+            )),
+        }
+    }
+
+    fn sync_capture(&self) -> io::Result<()> {
+        self.private.sync_all()?;
+        self.parent.sync_all()
+    }
+
+    fn finish(&self, record: Record) -> Result<&'static str, String> {
+        let outcome = self.check_and_remove(record);
+        if matches!(outcome, Ok("forgotten")) {
+            // Removal already succeeded. An fsync failure cannot be rolled back.
+            self.private
+                .sync_all()
+                .map_err(|e| format!("Cannot confirm removal of {}: {e}", self.path.display()))?;
+            return Ok("forgotten");
+        }
+        // Restore the actual captured entry, including a symlink or a still-open inode.
+        // A new editor save at the public name always wins.
+        fs::renameat_with(
+            &self.private,
+            &self.saved_name,
+            &self.parent,
+            self.name,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|e| {
+            format!(
+                "Retained the entry at {} because it could not be restored to {}: {e}",
+                self.retained.display(),
+                self.path.display()
+            )
+        })?;
+        self.parent
+            .sync_all()
+            .and_then(|()| self.private.sync_all())
+            .map_err(|e| format!("Cannot confirm restoration of {}: {e}", self.path.display()))?;
+        outcome.map_err(|e| format!("Could not forget {}: {e}", self.path.display()))
+    }
+
+    fn check_and_remove(&self, mut record: Record) -> io::Result<&'static str> {
+        self.sync_capture()?;
+        let checked = record.file.metadata()?;
+        let captured = fs::statat(&self.private, &self.saved_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (captured.st_dev, captured.st_ino) != (checked.dev(), checked.ino())
+            || checked.uid() != rustix::process::geteuid().as_raw()
+            || checked.mode() & 0o022 != 0
+        {
+            return Ok("changed");
+        }
+        // A Linux read lease refuses even a writer that has not written yet.
+        // Take it after capture so opens of the public name now reach a new entry.
+        // This single-purpose command starts no other SIGIO users. A lease-break
+        // request must leave time to return the file and the recovery information.
+        // SAFETY: SIG_IGN is a valid disposition for SIGIO.
+        if unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor is open and F_SETLEASE takes an integer lock type.
+        if unsafe { libc::fcntl(record.file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == -1 {
+            let e = io::Error::last_os_error();
+            return Err(if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    e.kind(),
+                    "a writer has the record open; finish the edit and retry",
+                )
+            } else {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot protect the record with a Linux read lease: {e}"),
+                )
+            });
+        }
+        record.file.rewind()?;
+        let bytes = foamy_helper::io::read_limited(&record.file, MAX_RECORD)?;
+        if bytes != record.bytes {
+            return Ok("changed");
+        }
+        // F_GETLEASE also reports a pending writer asking to break our lease.
+        // SAFETY: the descriptor stays open through unlink and fcntl takes no argument.
+        match unsafe { libc::fcntl(record.file.as_raw_fd(), libc::F_GETLEASE) } {
+            libc::F_RDLCK => {}
+            -1 => return Err(io::Error::last_os_error()),
+            _ => return Err(io::ErrorKind::WouldBlock.into()),
+        }
+        fs::unlinkat(&self.private, &self.saved_name, AtFlags::empty())?;
+        Ok("forgotten")
+    }
+}
+
+fn remove_read_record(path: &Path, record: Record) -> Result<&'static str, String> {
+    let slot = ForgetSlot::open(path)
+        .map_err(|error| format!("Cannot prepare to forget {}: {error}", path.display()))?;
+    if !slot.capture()? {
         return Ok("changed");
     }
-    std::fs::remove_file(path)
-        .map_err(|error| format!("Cannot remove {}: {error}", path.display()))?;
-    Ok("forgotten")
+    slot.finish(record)
 }
 
 /// Under the record lock: reads the record again with every check and
 /// deletes it only when it is the record the user was shown (revision
 /// `shown`). An unreadable or invalid file is reported and stays.
 fn forget_locked(path: &Path, shown: &str) -> Result<&'static str, String> {
+    if let Some(retained) = pending_forget(path)? {
+        return Err(review_retained(&retained));
+    }
     let Some(record) = read_record(path)? else {
         return Ok("none");
     };
-    if record.revision != shown {
+    if revision(&record.bytes) != shown {
         return Ok("changed");
     }
-    remove_read_record(path, &record)
+    remove_read_record(path, record)
 }
 
 /// `--forget`: the reply and the exit code. The re-read, the comparison and
 /// the delete run under the lock the earlier versions wrote the record
-/// under, so none of them changes it in between. A program that ignores
-/// that lock can still replace or edit the record after the last check; the
-/// same-file check in `remove_read_record` narrows that window, it does not
-/// close it.
+/// under. Editors need not take that lock: only the captured entry can be deleted.
 fn forget(path: &Path, shown: &str, wait: Duration) -> (Value, u8) {
     let reply = |state: &str, details: String, code: u8| {
         (json!({"state": state, "details": details}), code)
@@ -556,9 +728,11 @@ fn forget(path: &Path, shown: &str, wait: Duration) -> (Value, u8) {
     // Without a file at the name there is nothing to delete, and no lock
     // file (or state directory) is created for it.
     match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return reply("none", String::new(), 0);
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match pending_forget(path) {
+            Ok(None) => return reply("none", String::new(), 0),
+            Err(why) => return reply("error", why, 1),
+            Ok(Some(_)) => {}
+        },
         _ => {}
     }
     let _lock = match lock_record(path, wait) {
@@ -717,8 +891,44 @@ fn allow_commands(
 
 // ---- entry -----------------------------------------------------------------
 
+/// Report an abandoned capture only after its owner has released the lock.
+fn abandoned_capture(path: &Path) -> Result<Option<PathBuf>, String> {
+    if pending_forget(path)?.is_none() {
+        return Ok(None);
+    }
+    let lock_path = lock_path(path);
+    let problem = |e: &dyn std::fmt::Display| format!("Cannot check {}: {e}", lock_path.display());
+    let _lock = match crate::open_owned_record(&lock_path) {
+        Ok(lock) => match lock.try_lock_shared() {
+            Ok(()) => Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(e) => return Err(problem(&e)),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(problem(&e)),
+    };
+    // The capture we first observed may have finished while we opened the lock.
+    pending_forget(path)
+}
+
 fn help(peers: &[IpAddr], runner: &mut dyn Runner, path: &Path) -> (Value, u8) {
-    let record = read_record(path);
+    let retained = abandoned_capture(path);
+    let mut record = read_record(path);
+    let mut displayed_path = path;
+    let mut recovery = None;
+    match &retained {
+        Ok(Some(saved)) if matches!(&record, Ok(Some(r)) if !r.rules.is_empty()) => {
+            // Keep the new record's commands and UFW comments visible alongside the warning.
+            recovery = Some(review_retained(saved));
+        }
+        Ok(Some(saved)) => {
+            displayed_path = saved;
+            record = Err(review_retained(saved));
+        }
+        Err(why) if matches!(record, Ok(None)) => record = Err(why.clone()),
+        Err(why) => recovery = Some(why.clone()),
+        Ok(None) => {}
+    }
     // An invalid record changes no suggestion: the speakers' command stays
     // usable next to the report.
     let recorded: &[RecordedRule] = match &record {
@@ -730,8 +940,15 @@ fn help(peers: &[IpAddr], runner: &mut dyn Runner, path: &Path) -> (Value, u8) {
         Ok(commands) => ("ok", String::new(), commands),
         Err(detail) => ("error", detail, Vec::new()),
     };
+    let mut reply = record_reply(displayed_path, &record);
+    if let Ok(Some(saved)) = retained {
+        reply["recoveryPath"] = saved.display().to_string().into();
+    }
+    if let Some(warning) = recovery {
+        reply["details"] = warning.into();
+    }
     (
-        json!({"state": state, "details": details, "commands": commands, "record": record_reply(path, &record)}),
+        json!({"state": state, "details": details, "commands": commands, "record": reply}),
         u8::from(state == "error" || record.is_err()),
     )
 }
@@ -889,15 +1106,21 @@ mod tests {
         scope_for(ip(peer), &mut run).map(|scope| scope.allow_command(COMMENT))
     }
 
-    fn record_at(path: &Path, payload: &Value) -> Record {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
+    // Only the editor process opens the writable descriptor. Parallel tests
+    // that fork tools cannot inherit it and spuriously block a read lease.
+    fn editor_save(path: &Path, contents: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"umask 077; printf '%s' "$2" > "$1""#, "editor"])
+            .arg(path)
+            .arg(contents)
+            .status()
             .unwrap();
-        io::Write::write_all(&mut file, payload.to_string().as_bytes()).unwrap();
+        assert!(status.success());
+    }
+
+    fn record_at(path: &Path, payload: &Value) -> Record {
+        assert!(!path.exists());
+        editor_save(path, &payload.to_string());
         read_record(path).unwrap().unwrap()
     }
 
@@ -913,15 +1136,80 @@ mod tests {
         let wide = json!({"rules": [{"interface": "eth0", "network": "10.0.0.0/8"}]});
         record_at(&other, &wide);
         std::fs::rename(&other, &path).unwrap();
-        assert_eq!(remove_read_record(&path, &read), Ok("changed"));
+        assert_eq!(remove_read_record(&path, read), Ok("changed"));
         assert_eq!(std::fs::read(&path).unwrap(), wide.to_string().as_bytes());
         // Gone meanwhile: nothing to delete, and not this record any more.
+        let read = read_record(&path).unwrap().unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(remove_read_record(&path, &read), Ok("changed"));
+        assert_eq!(remove_read_record(&path, read), Ok("changed"));
         // The file that was read is deleted.
         let read = record_at(&path, &lan);
-        assert_eq!(remove_read_record(&path, &read), Ok("forgotten"));
+        assert_eq!(remove_read_record(&path, read), Ok("forgotten"));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn forget_keeps_an_in_place_save_after_the_record_was_read() {
+        let dir = crate::tests::Dir::new();
+        let path = dir.0.join("firewall.json");
+        let read = record_at(&path, &json!({"rules": []}));
+        let edited = "an editor's new bytes";
+        editor_save(&path, edited);
+        assert_eq!(remove_read_record(&path, read), Ok("changed"));
+        assert_eq!(std::fs::read(&path).unwrap(), edited.as_bytes());
+    }
+
+    #[test]
+    fn a_save_at_the_public_name_survives_both_removal_and_conflict_recovery() {
+        for held_writer in [false, true] {
+            let dir = crate::tests::Dir::new();
+            let path = dir.0.join("firewall.json");
+            let record = record_at(&path, &json!({"rules": []}));
+            let editor = held_writer.then(|| File::options().append(true).open(&path).unwrap());
+            let slot = ForgetSlot::open(&path).unwrap();
+            assert!(slot.capture().unwrap());
+            std::fs::write(&path, b"a new public entry").unwrap();
+            let result = slot.finish(record);
+            assert_eq!(
+                std::fs::read(&path).ok().as_deref(),
+                Some(b"a new public entry".as_slice()),
+                "Forget removed or overwrote the editor's newer public entry"
+            );
+            if let Some(mut editor) = editor {
+                let detail = result.expect_err("an open writer must keep its inode");
+                assert!(detail.contains(slot.retained.to_str().unwrap()), "{detail}");
+                io::Write::write_all(&mut editor, b"later edit").unwrap();
+                drop(editor);
+                assert!(
+                    std::fs::read(&slot.retained)
+                        .unwrap()
+                        .ends_with(b"later edit")
+                );
+            } else {
+                assert_eq!(result, Ok("forgotten"));
+                assert!(!slot.retained.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_forget_leaves_an_editors_save_to_an_old_recovery_name() {
+        let dir = crate::tests::Dir::new();
+        let path = dir.0.join("firewall.json");
+        record_at(&path, &json!({"rules": []}));
+        let interrupted = ForgetSlot::open(&path).unwrap();
+        assert!(interrupted.capture().unwrap());
+        let previous = pending_forget(&path).unwrap().unwrap();
+        std::fs::rename(&previous, dir.0.join("recovered")).unwrap();
+        let next = record_at(&path, &json!({"rules": []}));
+        let slot = ForgetSlot::open(&path).unwrap();
+        assert!(slot.capture().unwrap());
+        std::fs::write(&previous, b"a later save from the recovery editor").unwrap();
+        assert_eq!(slot.finish(next), Ok("forgotten"));
+        assert_eq!(
+            std::fs::read(previous).unwrap(),
+            b"a later save from the recovery editor"
+        );
     }
 
     #[test]
@@ -930,7 +1218,7 @@ mod tests {
         let path = dir.0.join("firewall.json");
         let read = record_at(&path, &json!({"rules": []}));
         let held = foamy_helper::lock::FileLock::exclusive(&lock_path(&path)).unwrap();
-        let (reply, code) = forget(&path, &read.revision, Duration::from_millis(60));
+        let (reply, code) = forget(&path, &revision(&read.bytes), Duration::from_millis(60));
         assert_eq!(
             (reply["state"].as_str(), code),
             (Some("busy"), 1),
@@ -938,7 +1226,7 @@ mod tests {
         );
         assert!(path.exists());
         drop(held);
-        let (reply, code) = forget(&path, &read.revision, Duration::from_millis(60));
+        let (reply, code) = forget(&path, &revision(&read.bytes), Duration::from_millis(60));
         assert_eq!(
             (reply["state"].as_str(), code),
             (Some("forgotten"), 0),

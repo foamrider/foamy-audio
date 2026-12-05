@@ -3,6 +3,7 @@ helper suggests, as text. `ip` is a fake; the record of earlier rules lives in
 a temporary XDG_STATE_HOME. The last class proves that no helper command runs
 a tool that elevates or touches the firewall."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -497,6 +498,44 @@ class RecordTest(FirewallHelpCase):
         self.write_record({"rules": [LAN]})
         self.assertEqual(self.revision(), shown)
         self.assertEqual(reply(self.forget(shown))["state"], "forgotten")
+
+    def test_forget_keeps_the_file_of_an_editor_that_still_has_it_open_for_writing(self):
+        self.write_record({"rules": [LAN]})
+        shown = self.revision()
+        with self.record.open("ab") as editor:
+            result = self.forget(shown)
+            editor.write(b"late edit")
+        self.assertTrue(self.record.exists(), "Forget unlinked the editor's still-writable inode")
+        self.assertTrue(self.record.read_bytes().endswith(b"late edit"))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(str(self.record), reply(result)["details"])
+
+    def test_interrupted_forget_reports_the_retained_path_after_restart(self):
+        self.write_record({"rules": [LAN]})
+        shown = self.revision()
+        retained = self.record.parent / ".firewall-forget" / "firewall-05a6.json"
+        retained.parent.mkdir(mode=0o700)
+        with self.write_lock().open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.record.rename(retained)
+            self.assertEqual(reply(self.help())["record"], self.no_record)
+        before = retained.read_bytes()
+        result = self.help()
+        self.assertEqual(reply(result)["record"]["path"], str(retained))
+        self.assertEqual(reply(result)["record"].get("recoveryPath"), str(retained))
+        self.assertEqual(reply(result)["record"]["state"], "invalid")
+        for new_record in (False, True):
+            if new_record:
+                self.write_record({"rules": [LAN]})
+                current = reply(self.help())["record"]
+                self.assertEqual(current["state"], "rules")
+                self.assertIn(str(retained), current["details"])
+                self.assertEqual(current["recoveryPath"], str(retained))
+            result = self.forget(shown)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(str(retained), reply(result)["details"])
+            self.assertEqual(retained.read_bytes(), before)
+            self.assertEqual(self.record.exists(), new_record)
 
     def test_forget_needs_the_lock_file_of_the_earlier_versions(self):
         lock = Path(str(self.record) + ".lock")

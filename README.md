@@ -13,7 +13,7 @@ omarchy plugin add https://github.com/foamrider/foamy-audio.git --enable
 ```
 
 Remove the stock audio widget from the bar when replacing it. Requires
-Omarchy 4.5.
+Omarchy 4.5 or 4.6.
 
 Requires PipeWire (with `pipewire-pulse` for `pactl`). AirPlay, the firewall
 command in Troubleshooting and the microphone meter for non-stereo inputs run a bundled static
@@ -93,13 +93,17 @@ rights. Version 1.3.0 does not.
   whether a rule is still in UFW. A file with content that the earlier
   versions never wrote, or with more than 256 rules, is reported as not
   valid and is never deleted; open the file to see its rules.
-- **Forget** deletes the list, and only the list that is shown: if the file
-  changed meanwhile, the new content shows and nothing is deleted. Forget
-  takes the lock the earlier versions used (`firewall.json.lock`), so a
-  helper of an earlier version cannot change the file during the delete. A
-  program that ignores that lock can still change the file between the last
-  check and the delete. The empty lock file stays; you can delete it when no
-  earlier version is installed any more.
+- **Forget** deletes the displayed version of the list. It keeps the lock
+  used by earlier versions (`firewall.json.lock`) and checks for edits even
+  from programs that ignore that lock. If an editor has the file open for
+  writing, finish the edit, close the file and check the list again.
+- If an editor saves a second file during recovery, its save stays at
+  `firewall.json`. The helper reports the exact path of the retained file
+  in `.firewall-forget/` beside that list. An interrupted Forget can also
+  leave a file there. After the helper exits, review the
+  retained file and move it outside the recovery folder before retrying. Forget needs a filesystem that supports Linux read leases and no-replace renames. Later Forget
+  requests preserve that file. The empty lock file can be removed once no
+  earlier version is installed.
 - For a network that has a recorded rule, the command above carries that
   rule's comment (`Foamy Audio AirPlay uid <uid>`). UFW would otherwise
   change the comment of the existing rule, and the listed delete command

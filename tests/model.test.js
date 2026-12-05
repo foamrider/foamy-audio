@@ -276,11 +276,11 @@ test("firewall help: a reply is taken only when every command has the documented
 
   assert.deepEqual(Model.parseFirewallHelp(reply("ok", [allow(lan)], rules([remove(v6, tagged)]))), {
     state: "ok", commands: [allow(lan).command], recordState: "rules", recordCommands: [remove(v6, tagged).command],
-    recordRevision: "2a-00ff", recordPath: "/state/firewall.json", details: ""
+    recordRevision: "2a-00ff", recordPath: "/state/firewall.json", recordRecoveryPath: "", details: ""
   })
   assert.deepEqual(Model.parseFirewallHelp(reply("nopeers", [], {})), {
     state: "nopeers", commands: [], recordState: "none", recordCommands: [],
-    recordRevision: "", recordPath: "/state/firewall.json", details: ""
+    recordRevision: "", recordPath: "/state/firewall.json", recordRecoveryPath: "", details: ""
   })
   // Two recorded rules for one scope: the first one's comment.
   assert.deepEqual(Model.parseFirewallHelp(reply("ok", [allow(lan)], rules([remove(lan), remove(lan, tagged)]))).commands, [allow(lan).command])
