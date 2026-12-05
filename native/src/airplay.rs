@@ -15,7 +15,7 @@ use foamy_helper::{Failure, json};
 use serde_json::{Map, Value, json};
 
 use crate::py;
-use crate::run::{Completed, Runner, System, last_line};
+use crate::run::{Runner, System, last_line};
 
 const PULSE_MODULE: &str = "module-raop-discover";
 const PIPEWIRE_MODULE: &str = "libpipewire-module-raop-discover";
@@ -213,12 +213,14 @@ fn local_output_name(name: &str) -> bool {
 fn valid_state(state: &State) -> bool {
     let id = |value: &Value| value.as_u64().is_some_and(|v| u32::try_from(v).is_ok());
     let text = |value: &Value| value.as_str().is_some_and(|s| !s.contains('\0'));
-    // Both discovery writers (Python and Rust) save these five fields together.
-    // Select can also write a routing record before discovery starts.
+    // Discovery writers save moduleId, peers and the restore fields together.
+    // Select can also write a routing record before discovery starts. Records
+    // from 1.3.0 and earlier also carry a boolean `owned` with discovery;
+    // read_state drops it.
     let discovery = state.contains_key("moduleId");
     let restore = state.contains_key("restoreName");
     let group = state.contains_key("groupName");
-    if state.contains_key("owned") != discovery
+    if (state.contains_key("owned") && !discovery)
         || state.contains_key("peers") != discovery
         || (discovery && !restore)
         || (restore
@@ -287,7 +289,13 @@ fn read_state(path: &Path) -> Result<State, String> {
                 | "selectedNames"
         )
     });
-    valid_state(&state).then_some(state).ok_or_else(invalid)
+    if !valid_state(&state) {
+        return Err(invalid());
+    }
+    // Foamy never unloads discovery, so an earlier version's ownership flag
+    // means nothing now.
+    state.remove("owned");
+    Ok(state)
 }
 
 fn write_state(path: &Path, state: &State) -> Result<(), String> {
@@ -938,12 +946,14 @@ pub fn start(
         Err(error) => return Ok((json!({"ok": false, "error": error}), 1)),
     };
     let remembered = py::integer(current.get("moduleId"));
-    let (module_id, owned, loaded) = match remembered {
-        Some(id) if existing.contains(&id) => {
-            (id, current.get("owned") == Some(&Value::Bool(true)), false)
-        }
-        // Reuse a module enabled elsewhere, but never unload what this panel did not create.
-        _ if !existing.is_empty() => (existing[0], false, false),
+    // Discovery is reused when any client loaded it, and a module this start
+    // loads stays loaded after the session ends: PipeWire removes it when it
+    // restarts. Foamy never unloads it, because pipewire-pulse gives a freed
+    // module number to the next module and an unload by number could hit
+    // another client's module.
+    let module_id = match remembered {
+        Some(id) if existing.contains(&id) => id,
+        _ if !existing.is_empty() => existing[0],
         _ => {
             if !std::fs::metadata(module_path).is_ok_and(|meta| meta.is_file()) {
                 return Ok((
@@ -963,7 +973,7 @@ pub fn start(
                 ));
             }
             match result.stdout.trim().parse::<u32>().ok().map(i64::from) {
-                Some(id) => (id, true, true),
+                Some(id) => id,
                 None => {
                     return Ok((
                         json!({"ok": false, "error": "PipeWire returned an invalid AirPlay module id"}),
@@ -984,7 +994,6 @@ pub fn start(
     };
     let mut payload = State::new();
     payload.insert("moduleId".into(), module_id.into());
-    payload.insert("owned".into(), owned.into());
     payload.insert(
         "restoreId".into(),
         remembered_or(restore_id, "restoreId").into(),
@@ -999,26 +1008,18 @@ pub fn start(
             payload.insert(key.into(), value.clone());
         }
     }
-    // Only the state file tells a later stop that the module is ours to
-    // unload. A module this start loaded is saved before the scan, which can
-    // fail or be cut short by a stopped helper, or unloaded again if the save
-    // fails.
-    if loaded && let Err(error) = write_state(path, &payload) {
-        return Err(
-            match checked(runner, &["pactl", "unload-module", &module_id.to_string()]) {
-                Ok(_) => error,
-                Err(unload) => format!("{error}; {unload}"),
-            },
-        );
-    }
+    // The session is saved before the scan, which can fail or be cut short
+    // by a stopped helper: a later stop then still finds the restore target
+    // and the group. A failed save leaves no session (discovery stays loaded).
+    write_state(path, &payload)?;
     let scan = discover(runner).and_then(|peers| {
         payload.insert("peers".into(), Value::Array(peers));
         write_state(path, &payload)
     });
     if let Err(error) = scan {
+        // The session saved above is active: the panel ends it.
         let mut reply = failed(&error);
         reply["active"] = true.into();
-        reply["owned"] = owned.into();
         return Ok((reply, 1));
     }
     let mut reply = State::new();
@@ -1045,39 +1046,19 @@ pub fn stop(
             .map(py::str_of)
             .unwrap_or_default()
     };
-    let mut errors: Vec<String> = Vec::new();
     if !skip_restore && !target.is_empty() {
         route(&target, runner)?;
     }
     remove_group(&current, runner)?;
     clean_groups(&current, path, runner)?;
-    let module_id = py::integer(current.get("moduleId"));
-    if current.get("owned") == Some(&Value::Bool(true))
-        && let Some(module_id) = module_id
-    {
-        match module_ids(runner)? {
-            Err(error) => errors.push(error),
-            Ok(existing) if existing.contains(&module_id) => {
-                let result: Completed =
-                    runner.run(&["pactl", "unload-module", &module_id.to_string()])?;
-                if result.code != 0 {
-                    errors.push(last_line(&result, "Could not stop AirPlay discovery"));
-                }
-            }
-            Ok(_) => {}
-        }
+    // The session ends here; the discovery module stays loaded (see start).
+    if let Err(error) = remove_state(path) {
+        return Ok((
+            json!({"ok": false, "error": format!("Could not clear AirPlay session state: {error}"), "restoreName": target}),
+            1,
+        ));
     }
-    // Keep ownership information when teardown fails so a retry can clean up.
-    if errors.is_empty()
-        && let Err(error) = remove_state(path)
-    {
-        errors.push(format!("Could not clear AirPlay session state: {error}"));
-    }
-    let ok = errors.is_empty();
-    Ok((
-        json!({"ok": ok, "error": errors.join("; "), "restoreName": target}),
-        if ok { 0 } else { 1 },
-    ))
+    Ok((json!({"ok": true, "error": "", "restoreName": target}), 0))
 }
 
 pub fn status(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
@@ -1165,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn start_loads_one_owned_module_and_remembers_local_output() {
+    fn start_loads_one_module_and_remembers_local_output() {
         let dir = Dir::new();
         let module = dir.0.join("libpipewire-module-raop-discover.so");
         std::fs::write(&module, b"").unwrap();
@@ -1174,7 +1155,6 @@ mod tests {
         let (reply, code) =
             start("62", "alsa_output.creative", &mut runner, &state, &module).unwrap();
         assert_eq!(code, 0);
-        assert_eq!(reply["owned"], true);
         assert_eq!(reply["moduleId"], 536870916);
         assert_eq!(
             runner.calls[1],

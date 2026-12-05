@@ -48,10 +48,9 @@ def waits_for_lock(pid, path):
     return False
 
 
-def discovery_state(module_id, owned, restore_name="", restore_id="", **fields):
+def discovery_state(module_id, restore_name="", restore_id="", **fields):
     return {
         "moduleId": module_id,
-        "owned": owned,
         "peers": [],
         "restoreId": restore_id,
         "restoreName": restore_name,
@@ -82,7 +81,7 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     def test_select_local_removes_group_but_keeps_discovery_and_peers(self):
         state = {
-            **discovery_state(50, True, "alsa_output.old", "61"),
+            **discovery_state(50, "alsa_output.old", "61"),
             "peers": [
                 {
                     "name": "Speaker",
@@ -113,7 +112,6 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(reply(result), {"ok": True, "error": "", "selectedNames": [], "target": "alsa_output.local"})
         saved = self.saved()
         self.assertEqual(saved["moduleId"], 50)
-        self.assertTrue(saved["owned"])
         self.assertEqual(saved["peers"], state["peers"])
         self.assertEqual(saved["restoreName"], "alsa_output.local")
         self.assertEqual(saved["restoreId"], "62")
@@ -135,7 +133,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertNothingLeft()
 
     def test_missing_local_output_preserves_session_and_routing(self):
-        original = json.dumps(discovery_state(50, True, selectedNames=["raop_sink.a"]))
+        original = json.dumps(discovery_state(50, selectedNames=["raop_sink.a"]))
         self.state.write_text(original)
         self.fakes.queue("pactl", "[]")
         result = self.run_bridge("select", "--local-name", "alsa_output.missing")
@@ -196,7 +194,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         # then the group goes; discovery stays on.
         self.write_state(
             {
-                **discovery_state(50, True, "alsa_output.local", "62"),
+                **discovery_state(50, "alsa_output.local", "62"),
                 "groupModuleId": 51,
                 "groupName": "foamy_airplay_group_1",
                 "selectedNames": ["raop_sink.a", "raop_sink.b"],
@@ -229,7 +227,7 @@ class AirPlayBridgeTest(unittest.TestCase):
                 ["pactl", "unload-module", "51"],
             ],
         )
-        self.assertEqual(self.saved(), discovery_state(50, True, "alsa_output.local", "62", selectedNames=[]))
+        self.assertEqual(self.saved(), discovery_state(50, "alsa_output.local", "62", selectedNames=[]))
         self.assertNothingLeft()
 
     def test_no_target_without_a_remembered_output(self):
@@ -331,7 +329,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         sinks = [{"index": 70, "name": "raop_sink.a"}, {"index": 71, "name": "raop_sink.b"}]
         self.write_state(
             {
-                **discovery_state(50, True, "alsa_output.local", "62"),
+                **discovery_state(50, "alsa_output.local", "62"),
                 "groupModuleId": 40,
                 "groupName": "foamy_airplay_group_7",
                 "selectedNames": ["raop_sink.c", "raop_sink.d"],
@@ -383,7 +381,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(
             self.saved(),
             {
-                **discovery_state(50, True, "alsa_output.local", "62"),
+                **discovery_state(50, "alsa_output.local", "62"),
                 "groupModuleId": 536870920,
                 "groupName": group,
                 "selectedNames": ["raop_sink.a", "raop_sink.b"],
@@ -719,7 +717,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         # A shell reload: the stop the quitting shell started (detached) still
         # runs when the new shell's select starts. Discovery was enabled from
         # outside, so the stop leaves the discovery module.
-        self.write_state(discovery_state(27, False, "alsa_output.local"))
+        self.write_state(discovery_state(27, "alsa_output.local"))
         sinks = [{"index": 70, "name": "raop_sink.a"}, {"index": 71, "name": "raop_sink.b"}]
         self.fakes.queue(
             "pactl",
@@ -820,76 +818,79 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(self.fakes.argvs(), [MODULES])
         self.assertFalse(self.state.exists())
 
-    def test_stop_restores_audio_before_unloading_owned_module(self):
-        self.write_state(discovery_state(536870916, True, "alsa_output.creative", "62"))
-        self.fakes.queue("pactl", "", "alsa_output.creative", "[]", "536870916\tmodule-raop-discover\n", "")
+    def test_stop_restores_audio_and_leaves_discovery_loaded(self):
+        self.write_state(discovery_state(536870916, "alsa_output.creative", "62"))
+        self.fakes.queue("pactl", "", "alsa_output.creative", "[]")
         result = self.run_bridge("stop")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": "alsa_output.creative"})
         self.assertEqual(
             self.fakes.argvs(),
-            [
-                ["pactl", "set-default-sink", "alsa_output.creative"],
-                GET_DEFAULT,
-                STREAMS,
-                MODULES,
-                ["pactl", "unload-module", "536870916"],
-            ],
+            [["pactl", "set-default-sink", "alsa_output.creative"], GET_DEFAULT, STREAMS],
         )
         self.assertFalse(self.state.exists())
+        self.assertNothingLeft()
 
-    def test_stop_restores_the_requested_output_and_keeps_state_on_failure(self):
-        self.write_state(discovery_state(30, True, "alsa_output.old"))
-        self.fakes.queue(
-            "pactl",
-            "",
-            "alsa_output.new",
-            "[]",
-            "30\tmodule-raop-discover\n",
-            {"stderr": "Failure: Access denied\n", "code": 1},
-        )
+    def test_stop_restores_the_requested_output_and_keeps_the_session_on_failure(self):
+        self.write_state(discovery_state(30, "alsa_output.old"))
+        saved = self.state.read_text()
+        self.fakes.queue("pactl", {"stderr": "Failure: Access denied\n", "code": 1})
         result = self.run_bridge("stop", "--restore-id", "9", "--restore-name", "alsa_output.new")
         self.assertEqual(result.returncode, 1)
+        self.assertFalse(reply(result)["ok"])
+        self.assertEqual(self.fakes.argvs(), [["pactl", "set-default-sink", "alsa_output.new"]])
+        # The session stays so a retry can restore the output.
+        self.assertEqual(self.state.read_text(), saved)
+
+    def test_stop_never_lists_or_unloads_discovery(self):
+        # pipewire-pulse gives a freed module number to the next module, so the
+        # recorded number can name another client's discovery module. A session
+        # that loaded discovery, one that reused it, and records from 1.3.0
+        # that say whether they own the module all end with no pactl call
+        # (none is queued: any call fails the stop).
+        legacy = {**discovery_state(30), "owned": True}
+        for record in (discovery_state(30), legacy, {**legacy, "owned": False}):
+            with self.subTest(record=record):
+                before = len(self.fakes.argvs())
+                self.write_state(record)
+                result = self.run_bridge("stop", "--skip-restore")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": ""})
+                self.assertEqual(self.fakes.argvs()[before:], [], "the stop touched the discovery module")
+                self.assertFalse(self.state.exists())
+
+    def test_a_record_from_an_earlier_version_works_without_its_owned_flag(self):
+        legacy = {**discovery_state(30, "alsa_output.local", "4"), "owned": True}
+        self.write_state(legacy)
+        self.fakes.queue("pactl", "30\tmodule-raop-discover\n")
+        result = self.run_bridge("status")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
-            reply(result), {"ok": False, "error": "Failure: Access denied", "restoreName": "alsa_output.new"}
+            reply(result), {"ok": True, "active": True, "error": "", **discovery_state(30, "alsa_output.local", "4")}
         )
-        self.assertEqual(self.fakes.argvs()[0], ["pactl", "set-default-sink", "alsa_output.new"])
-        # Ownership is kept so a retry can clean up.
-        self.assertEqual(self.saved()["moduleId"], 30)
-
-    def test_stop_leaves_a_module_it_did_not_load(self):
-        self.write_state(discovery_state(27, False))
-        self.fakes.queue("pactl", "27\tmodule-raop-discover\n")
-        result = self.run_bridge("stop", "--skip-restore")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.fakes.argvs(), [])
-        self.assertFalse(self.state.exists())
-
-    def test_stop_leaves_a_discovery_module_whose_id_was_reused(self):
-        # After a server restart the remembered id can name another module.
-        self.write_state(discovery_state(30, True))
-        self.fakes.queue("pactl", "30\tmodule-null-sink\n")
-        result = self.run_bridge("stop", "--skip-restore")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": ""})
-        self.assertEqual(self.fakes.argvs(), [MODULES])
-        self.assertFalse(self.state.exists())
+        self.fakes.queue("pactl", "30\tmodule-raop-discover\n")
+        self.fakes.queue("avahi-browse", "")
+        result = self.run_bridge("start")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("owned", reply(result))
+        self.assertEqual(self.saved(), discovery_state(30, "alsa_output.local", "4"))
+        self.assertNothingLeft()
 
     def test_module_listing_accepts_pulse_and_native_raop_names(self):
         listing = "\n536870916\tmodule-raop-discover\n27 libpipewire-module-raop-discover { }\nnot-an-id module-raop-discover\n"
         for module_id in (536870916, 27):
-            self.write_state(discovery_state(module_id, True))
+            self.write_state(discovery_state(module_id))
             self.fakes.queue("pactl", listing)
             result = self.run_bridge("status")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
                 reply(result),
-                {"ok": True, "active": True, "error": "", **discovery_state(module_id, True)},
+                {"ok": True, "active": True, "error": "", **discovery_state(module_id)},
             )
             self.assertTrue(self.state.exists())
 
     def test_status_forgets_a_session_whose_module_is_gone(self):
-        self.write_state(discovery_state(12, True))
+        self.write_state(discovery_state(12))
         self.fakes.queue("pactl", "13\tmodule-raop-discover\n")
         result = self.run_bridge("status")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -898,7 +899,7 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     def test_status_reports_the_last_line_of_a_pactl_failure(self):
         # A failed listing proves nothing about the module: the session stays.
-        self.write_state(discovery_state(12, True))
+        self.write_state(discovery_state(12))
         saved = self.state.read_text()
         self.fakes.queue(
             "pactl", {"stdout": "ignored", "stderr": "Connection failure\nConnection refused\n", "code": 1}
@@ -918,9 +919,9 @@ class AirPlayBridgeTest(unittest.TestCase):
                     self.assertFalse(self.state.exists())
 
     def test_unreadable_session_blocks_actions_and_preserves_ownership(self):
-        complete = json.dumps(discovery_state(31, True)).encode()
+        complete = json.dumps(discovery_state(31)).encode()
         duplicates = dict(
-            discovery_state(31, True),
+            discovery_state(31),
             groupModuleId=42,
             groupName="foamy_airplay_group_1",
             selectedNames=["raop_sink.a", "raop_sink.a"],
@@ -929,14 +930,14 @@ class AirPlayBridgeTest(unittest.TestCase):
             (b"{not json", 0o600),
             (complete + b" " * (1 << 20), 0o600),
             (complete, 0o666),
-            (json.dumps(discovery_state(31, "yes")).encode(), 0o600),
+            (json.dumps({**discovery_state(31), "owned": "yes"}).encode(), 0o600),
             (b'{"owned":true}', 0o600),
             (b'{"groupModuleId":9}', 0o600),
-            (json.dumps(discovery_state(-1, True)).encode(), 0o600),
+            (json.dumps(discovery_state(-1)).encode(), 0o600),
             (b'{"peers":[]}', 0o600),
             (json.dumps(duplicates).encode(), 0o600),
-            (json.dumps(discovery_state(31, True, "raop_sink.kitchen", "2")).encode(), 0o600),
-            (json.dumps(discovery_state(31, True, "foamy_airplay_group_7", "2")).encode(), 0o600),
+            (json.dumps(discovery_state(31, "raop_sink.kitchen", "2")).encode(), 0o600),
+            (json.dumps(discovery_state(31, "foamy_airplay_group_7", "2")).encode(), 0o600),
             (b'{"groupModuleId":40,"groupName":"foamy_airplay_group_7"}', 0o600),
             (json.dumps({k: v for k, v in duplicates.items() if k != "selectedNames"}).encode(), 0o600),
             (b'{"restoreId":"2","restoreName":"raop_sink.kitchen","selectedNames":[]}', 0o600),
@@ -949,7 +950,7 @@ class AirPlayBridgeTest(unittest.TestCase):
             (b'{"restoreId":"4","selectedNames":["raop_sink.a"]}', 0o600),
             (b'{"selectedNames":["raop_sink.a","raop_sink.b"]}', 0o600),
             (b'{"selectedNames":[]}', 0o600),
-            (json.dumps(discovery_state(31, True, peers=[{"address": 17}])).encode(), 0o600),
+            (json.dumps(discovery_state(31, peers=[{"address": 17}])).encode(), 0o600),
             (b'{"restoreId":"4","restoreName":{},"selectedNames":[]}', 0o600),
             (b'{"selectedNames":[false]}', 0o600),
             (b'{"restoreId":"","restoreName":"","selectedNames":[]}', 0o600),
@@ -966,7 +967,7 @@ class AirPlayBridgeTest(unittest.TestCase):
                     self.assertEqual(self.fakes.argvs(), [])
 
     def test_oversize_discovery_preserves_the_session_for_stop(self):
-        state = discovery_state(31, True, "local")
+        state = discovery_state(31, "local")
         self.write_state(state)
 
         def receiver(i, model):
@@ -984,16 +985,15 @@ class AirPlayBridgeTest(unittest.TestCase):
                 self.fakes.queue("avahi-browse", listing)
                 result = self.run_bridge("start")
                 self.assertNotEqual(result.returncode, 0)
-                self.assertTrue(reply(result)["owned"])
+                self.assertIs(reply(result)["active"], True)
                 self.assertEqual(self.saved(), state)
-        self.fakes.queue("pactl", "31\tmodule-raop-discover\n", "")
         self.assertEqual(self.run_bridge("stop", "--skip-restore").returncode, 0)
-        self.assertEqual(self.fakes.argvs()[-1], ["pactl", "unload-module", "31"])
+        self.assertNotIn(["pactl", "unload-module", "31"], self.fakes.argvs())
         self.assertFalse(self.state.exists())
 
     def test_a_missing_tool_still_answers_in_json(self):
         os.unlink(self.fakes.bin / "pactl")
-        self.write_state(discovery_state(1, True, "alsa_output.local"))
+        self.write_state(discovery_state(1, "alsa_output.local"))
         result = self.run_bridge("stop")
         self.assertEqual(result.returncode, 1)
         payload = reply(result)
@@ -1003,8 +1003,8 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     def test_status_keeps_the_session_when_pactl_cannot_run(self):
         # pactl missing (or past its deadline) says nothing about the module:
-        # forgetting the session would leave the owned module loaded for good.
-        self.write_state(discovery_state(12, True))
+        # forgetting the session would lose its restore target and group.
+        self.write_state(discovery_state(12))
         saved = self.state.read_text()
         os.unlink(self.fakes.bin / "pactl")
         result = self.run_bridge("status")
@@ -1016,7 +1016,7 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     # ---- start and discovery -----------------------------------------------
 
-    def test_start_reuses_external_module_without_claiming_ownership(self):
+    def test_start_reuses_a_module_loaded_elsewhere(self):
         self.fakes.queue("pactl", "27\tlibpipewire-module-raop-discover\n")
         self.fakes.queue("avahi-browse", "")
         result = self.run_bridge("start", "--restore-id", "62", "--restore-name", "alsa_output.creative")
@@ -1028,7 +1028,6 @@ class AirPlayBridgeTest(unittest.TestCase):
                 "ok": True,
                 "error": "",
                 "moduleId": 27,
-                "owned": False,
                 "restoreId": "62",
                 "restoreName": "alsa_output.creative",
                 "peers": [],
@@ -1037,7 +1036,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(self.fakes.argvs(), [MODULES, AVAHI])
         self.assertEqual(self.saved(), {k: v for k, v in payload.items() if k not in ("ok", "error")})
 
-    def test_start_keeps_remembered_ownership_group_and_restore_target(self):
+    def test_start_keeps_the_remembered_module_group_and_restore_target(self):
         self.write_state(
             {
                 "moduleId": 31,
@@ -1068,7 +1067,6 @@ class AirPlayBridgeTest(unittest.TestCase):
             self.saved(),
             {
                 "moduleId": 31,
-                "owned": True,
                 "restoreId": "5",
                 "restoreName": "alsa_output.kept",
                 "peers": [],
@@ -1153,7 +1151,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(reply(result), {"ok": False, "error": "Could not inspect PipeWire modules"})
 
     @needs_namespace(RAOP_DIR)
-    def test_start_loads_one_owned_module_and_remembers_local_output(self):
+    def test_start_loads_one_module_and_remembers_local_output(self):
         self.fakes.bind_raop(installed=True)
         self.fakes.queue("pactl", "", "536870916\n")
         self.fakes.queue("avahi-browse", "")
@@ -1161,16 +1159,16 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = reply(result)
         self.assertTrue(payload["ok"])
-        self.assertTrue(payload["owned"])
+        self.assertNotIn("owned", payload)
         self.assertEqual(payload["moduleId"], 536870916)
         self.assertEqual(self.fakes.argvs(), [MODULES, ["pactl", "load-module", "module-raop-discover"], AVAHI])
         self.assertEqual(self.saved()["restoreName"], "alsa_output.creative")
 
     @needs_namespace(RAOP_DIR)
-    def test_a_scan_that_cannot_run_leaves_the_loaded_module_to_the_next_stop(self):
+    def test_a_scan_that_cannot_run_leaves_a_session_for_the_next_stop(self):
         # avahi-browse is optional, and it can also time out: the start fails
-        # after it loaded discovery, and only the state file tells a later
-        # stop that the module is this plugin's to unload.
+        # after it loaded discovery. The session is saved, so the panel ends
+        # it; the module stays loaded.
         self.fakes.bind_raop(installed=True)
         os.unlink(self.fakes.bin / "avahi-browse")
         self.fakes.queue("pactl", "", "536870916\n")
@@ -1178,24 +1176,31 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("avahi-browse", reply(result)["error"])
         self.assertIs(reply(result)["active"], True)
-        self.assertIs(reply(result)["owned"], True)
-        self.fakes.queue("pactl", "536870916\tmodule-raop-discover\n", "")
+        self.assertEqual(self.saved(), discovery_state(536870916, "alsa_output.creative", "62"))
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(
-            self.fakes.argvs()[2:],
-            [MODULES, ["pactl", "unload-module", "536870916"]],
-            "the next stop did not unload the discovery module the failed start loaded",
-        )
+        self.assertEqual(self.fakes.argvs()[2:], [], "the stop touched the discovery module")
         self.assertFalse(self.state.exists())
         self.assertNothingLeft()
 
+    def test_a_failed_scan_with_discovery_from_elsewhere_leaves_a_session(self):
+        # Reused discovery is saved before the scan too, so a failed scan
+        # reports an active session that the panel can end.
+        os.unlink(self.fakes.bin / "avahi-browse")
+        self.fakes.queue("pactl", "27\tlibpipewire-module-raop-discover\n")
+        result = self.run_bridge("start", "--restore-id", "62", "--restore-name", "alsa_output.creative")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIs(reply(result)["active"], True)
+        self.assertEqual(self.saved(), discovery_state(27, "alsa_output.creative", "62"))
+        self.assertEqual(self.fakes.argvs(), [MODULES])
+
     @needs_namespace(RAOP_DIR)
-    def test_a_start_that_cannot_save_its_session_unloads_the_module_again(self):
-        # Without a record no later stop would unload it.
+    def test_a_start_that_cannot_save_its_session_reports_it_and_leaves_discovery(self):
+        # The save error is the reply and no session is left; the module it
+        # loaded stays loaded (never an unload by number).
         self.fakes.bind_raop(installed=True)
         blocked = self.fakes.root / "a-file"
-        self.fakes.queue("pactl", "", {"hold": "load", "stdout": "536870916\n"}, "")
+        self.fakes.queue("pactl", "", {"hold": "load", "stdout": "536870916\n"})
         process = self.spawn_bridge("start", env={"FOAMY_AUDIO_AIRPLAY_STATE": str(blocked / "state.json")})
         wait_until(lambda: len(self.fakes.argvs()) == 2, "discovery module loads")
         blocked.write_text("")
@@ -1205,8 +1210,8 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertTrue(json.loads(stdout)["error"].startswith("AirPlay helper failed: cannot create "), stdout)
         self.assertEqual(
             self.fakes.argvs(),
-            [MODULES, ["pactl", "load-module", "module-raop-discover"], ["pactl", "unload-module", "536870916"]],
-            "a discovery module that could not be recorded stayed loaded",
+            [MODULES, ["pactl", "load-module", "module-raop-discover"]],
+            "the start unloaded discovery after a failed save",
         )
         self.assertNothingLeft()
 
