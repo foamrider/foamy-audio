@@ -764,7 +764,7 @@ ShellRoot {
     }, 10000, function () {
       panel.open()
       until(function () {
-        return shell.service.airplayScanState === "error" && view !== null
+        return shell.service.wanted && shell.service.airplayScanState === "error" && view !== null
       }, 10000, noHelperOpen, "AirPlay reports the missing helper")
     }, "the startup status finds no helper")
   }
@@ -779,6 +779,7 @@ ShellRoot {
       until(function () {
         return shell.helpSettled("unavailable")
       }, 10000, function () {
+        eq(service.airplayScanning, false, "an open popup with no helper stops the scanning animation")
         eq(helpStatus(), FoamyI18n.t(shell.unavailableText), "the troubleshooting entry names the missing helper")
         eq(shown(view, "audioFirewallCommandForm", []).length, 1, "without a helper the form of the command still shows")
         // The AirPlay section's error and the entry's state line both say it.
