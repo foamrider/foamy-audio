@@ -634,6 +634,96 @@ esac
     return ok
 
 
+# The helper as a gated fake for tests/qml/SessionOrder.qml: each call is
+# logged with its arguments joined by "|". A status answers whether the
+# session existed when it began; the first and third status and the first
+# stop wait for the scene's gates (status1, status3, stop1).
+SESSION_HELPER = """#!/bin/sh
+(IFS='|'; printf '%s\\n' "$*") >> "$FOAMY_OUT/helper.log"
+HOLD
+case "$1 $2" in
+  "airplay status")
+    active=false
+    [ -e "$FOAMY_OUT/session" ] && active=true
+    case $(grep -c '^airplay|status$' "$FOAMY_OUT/helper.log") in
+      1) hold status1 || held status1 ;;
+      2) if [ -n "$FOAMY_RECHECK_ORDER" ]; then hold status2 || held status2; fi ;;
+      3) hold status3 || held status3 ;;
+    esac
+    echo "{\\"ok\\":true,\\"active\\":$active,\\"error\\":\\"\\",\\"peers\\":[],\\"selectedNames\\":[]}" ;;
+  "airplay select")
+    if [ "$FOAMY_RECHECK_ORDER" = select-failure ]; then
+      hold select || held select
+      echo '{"ok":false,"error":"Output unavailable"}'
+      exit 1
+    fi
+    echo '{"ok":true,"selectedNames":[]}' ;;
+  "airplay start") : > "$FOAMY_OUT/session"; echo '{"ok":true,"error":"","peers":[]}' ;;
+  "airplay stop")
+    if [ "$(grep -c '^airplay|stop' "$FOAMY_OUT/helper.log")" = 1 ]; then hold stop1 || held stop1; fi
+    rm -f "$FOAMY_OUT/session"
+    echo '{"ok":true,"error":"","restoreName":""}' ;;
+  *) echo '{"ok":false,"error":"fake helper: unexpected call"}'; exit 1 ;;
+esac
+""".replace("HOLD", HOLD, 1)
+# Status and start in order, the stop the first close began, the scan of the
+# popup that opened during it, and the stop teardown sends (detached).
+SESSION_CALLS = [
+    "airplay|status",
+    START,
+    "airplay|status",
+    STOP,
+    START,
+    "airplay|status",
+    STOP,
+]
+
+
+def run_session_order(order=""):
+    """tests/qml/SessionOrder.qml: session calls in order, stale replies and deadlines ignored."""
+    r = harness.Run(
+        harness.test_host(),
+        (PLUGIN / "tests/qml/SessionOrder.qml").read_text(),
+        plugin=None,
+        prefix="fa-so-",
+        fakebin=fakebin(),
+    )
+    plugin = hostenv.fake_helper_plugin(PLUGIN, r.base / "plugin-copy", "foamy-audio-helper", SESSION_HELPER)
+    (r.root / "plugin").symlink_to(plugin, target_is_directory=True)
+    r.env.update(FOAMY_FAKE_ERROR=FAKE_ERROR, FOAMY_RECHECK_ORDER=order)
+    r.run(60)
+    expected = SESSION_CALLS
+    if order:
+        expected = ["airplay|status", START, "airplay|status"]
+        if order == "disconnect":
+            expected = ["airplay|status", START]
+        if order == "select-failure":
+            expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen"]
+        if order.startswith("local"):
+            expected.append("airplay|select|--local-name|alsa_output.usb")
+        expected.append(STOP)
+    log = r.out / "helper.log"
+    # The teardown's stop runs detached: it can land after qs quit.
+    harness.wait_for(lambda: lines(log) == expected and not (r.out / "session").exists(), 5)
+    failures = r.failures() + elevated(r)
+    if lines(log) != expected:
+        failures.append(f"FOAMY FAIL helper calls: {lines(log)}")
+    if (r.out / "session").exists():
+        failures.append("FOAMY FAIL a session survived the scene")
+    if r.host_commands():
+        failures.append(f"FOAMY FAIL host commands ran without a fake: {r.host_commands()}")
+    result = next(
+        (line.split("FOAMY RESULT ", 1)[1] for line in r.log.splitlines() if "FOAMY RESULT" in line), "no result"
+    )
+    ok = "FOAMY DONE" in r.log and not failures
+    print(f"{'PASS' if ok else 'FAIL'} runtime session order {order or 'lifecycle'}: {result}")
+    if not ok:
+        print("\n".join("    " + line for line in (failures or r.log.splitlines()[-40:])))
+    else:
+        r.cleanup()
+    return ok
+
+
 # `omarchy-audio-sink-availability sources` for tests/qml/SourceAvailability.qml,
 # by its run: the headset unplugged, an empty listing, both unplugged,
 # plugged in. The sink listing is empty.
@@ -722,6 +812,18 @@ if __name__ == "__main__":
         run_discovery_failure("nonzero"),
         run_discovery_failure("missing"),
         run_discovery_failure("timeout"),
+        *(
+            run_session_order(order)
+            for order in (
+                "",
+                "local-first",
+                "local-second",
+                "close-first",
+                "close-second",
+                "disconnect",
+                "select-failure",
+            )
+        ),
         run_muted_mic(DIM_RED),
         run_muted_mic(BRIGHT_ACCENT),
         run_helper("helper"),
