@@ -623,7 +623,7 @@ Singleton {
     else if (operation === "reconcile")
       applyAirplayRecovery(code, raw)
     else
-      applyAirplayStatus(raw, operation === "observeWithOutputChange")
+      applyAirplayStatus(code, raw, operation === "observeWithOutputChange")
   }
 
   function startAirplayScan() {
@@ -671,10 +671,12 @@ Singleton {
   function applyAirplayRecovery(code, raw) {
     var payload = parseAirplayPayload(raw)
     if (code === 0 && payload.ok === true) {
-      airplaySession = payload.active === true ? "active" : "idle"
       if (payload.active === true) {
+        airplaySession = "active"
         airplayPeers = payload.peers && payload.peers.slice ? payload.peers.slice() : []
         selectedAirplayNames = payload.selectedNames || []
+      } else if (payload.active === false) {
+        clearAirplaySession()
       }
     }
     advanceAirplaySession()
@@ -703,28 +705,33 @@ Singleton {
       airplayError = String(payload.error || "Could not stop AirPlay")
       return
     }
-    airplaySession = "idle"
+    clearAirplaySession()
     airplayError = ""
     airplayScanState = airplayStopResultState
-    airplayPeers = []
-    selectedAirplayNames = []
     // A popup opened during the stop gets its scan now.
     advanceAirplaySession()
   }
 
+  function clearAirplaySession() {
+    airplaySession = "idle"
+    selectedAirplayNames = []
+    // Changing the peer list also invalidates Firewall Help for the old peers.
+    airplayPeers = []
+  }
+
   // A status reply: at startup, when a popup opens on an active session, or
   // from a test. A failed status keeps what was known.
-  function applyAirplayStatus(raw, outputChanged = false) {
+  function applyAirplayStatus(code, raw, outputChanged = false) {
     var payload = parseAirplayPayload(raw)
-    if (payload.ok === true) {
+    if (code === 0 && payload.ok === true) {
       if (payload.active === true) {
         airplaySession = airplaySession !== "active" && !wanted && !readySink ? "leftover" : "active"
         airplayPeers = payload.peers && payload.peers.slice ? payload.peers.slice() : []
         selectedAirplayNames = payload.selectedNames || []
         // Only popup demand owns an empty-scan deadline (advanceAirplaySession).
         airplayScanState = rawWirelessAudioSinks.length > 0 ? "results" : "idle"
-      } else {
-        airplaySession = "idle"
+      } else if (payload.active === false) {
+        clearAirplaySession()
       }
     }
     if (outputChanged)

@@ -183,6 +183,35 @@ function firewallTexts(rules) {
   })
 }
 
+function firewallCommentsMatch(allowed, recorded) {
+  // An allow command has the comment of the first recorded rule for its
+  // interface and network, or the plain comment when the record has no such
+  // rule. With another comment UFW would change the comment of the existing
+  // rule, and the recorded delete command would no longer match.
+  var comments = new Map()
+  for (var rule of recorded) {
+    if (!comments.has(rule.scope)) comments.set(rule.scope, rule.comment)
+  }
+  return allowed.every(function (rule) {
+    return rule.comment === (comments.has(rule.scope) ? comments.get(rule.scope) : FIREWALL_COMMENT)
+  })
+}
+
+function firewallRecordMetadata(record) {
+  // Forget names the record by its revision: rules without one cannot be forgotten.
+  var revision = typeof record.revision === "string" ? record.revision : ""
+  if (record.state === "rules" && !FIREWALL_REVISION.test(revision)) return null
+  var path = typeof record.path === "string" && record.path.length <= 4096 ? record.path.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ") : ""
+  var recovery = record.recoveryPath
+  if (recovery !== undefined && (typeof recovery !== "string" || recovery.charAt(0) !== "/" || recovery.length > 4096))
+    return null
+  return {
+    revision: record.state === "rules" ? revision : "",
+    path: path,
+    recoveryPath: recovery ? recovery.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, " ") : ""
+  }
+}
+
 // { state: "ok" | "nopeers" | "error", commands, recordState: "none" |
 // "rules" | "invalid", recordCommands, recordRevision, recordPath, details },
 // or null for a reply that is not one.
@@ -201,26 +230,9 @@ function parseFirewallHelp(raw) {
   var recorded = firewallRules(record.commands, FIREWALL_DELETE, 0)
   if (!allowed || !recorded) return null
   if ((reply.state === "ok") !== (allowed.length > 0) || (record.state === "rules") !== (recorded.length > 0)) return null
-  // An allow command has the comment of the first recorded rule for its
-  // interface and network, or the plain comment when the record has no such
-  // rule. With another comment UFW would change the comment of the existing
-  // rule, and the recorded delete command would no longer match.
-  for (var i = 0; i < allowed.length; i++) {
-    var expected = FIREWALL_COMMENT
-    for (var j = 0; j < recorded.length; j++)
-      if (recorded[j].scope === allowed[i].scope) {
-        expected = recorded[j].comment
-        break
-      }
-    if (allowed[i].comment !== expected) return null
-  }
-  // Forget names the record by its revision: rules without one cannot be forgotten.
-  var revision = typeof record.revision === "string" ? record.revision : ""
-  if (record.state === "rules" && !FIREWALL_REVISION.test(revision)) return null
-  var path = typeof record.path === "string" && record.path.length <= 4096 ? record.path.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ") : ""
-  var recovery = record.recoveryPath
-  if (recovery !== undefined && (typeof recovery !== "string" || recovery.charAt(0) !== "/" || recovery.length > 4096))
-    return null
+  if (!firewallCommentsMatch(allowed, recorded)) return null
+  var metadata = firewallRecordMetadata(record)
+  if (!metadata) return null
   var details = [reply.details, record.details].filter(function (text) {
     return typeof text === "string" && text !== ""
   })
@@ -229,9 +241,9 @@ function parseFirewallHelp(raw) {
     commands: firewallTexts(allowed),
     recordState: record.state,
     recordCommands: firewallTexts(recorded),
-    recordRevision: record.state === "rules" ? revision : "",
-    recordPath: path,
-    recordRecoveryPath: recovery ? recovery.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, " ") : "",
+    recordRevision: metadata.revision,
+    recordPath: metadata.path,
+    recordRecoveryPath: metadata.recoveryPath,
     details: details.join("; ").slice(0, 2000)
   }
 }

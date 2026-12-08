@@ -329,7 +329,12 @@ HOLD
 MODE
 none='{"state":"none","path":"RECORD","details":"","revision":"","commands":[]}'
 case "$1 $2" in
-  "airplay status") echo '{"ok":true,"active":false,"error":""}' ;;
+  "airplay status")
+    case "$(mode status)" in
+      failed) echo '{"ok":false,"active":false,"error":"fake audio server unavailable"}'; exit 1 ;;
+      interrupted) echo '{"ok":true,"active":false,"error":""}'; exit 124 ;;
+      *) echo '{"ok":true,"active":false,"error":""}' ;;
+    esac ;;
   "airplay start")
     if [ ! -e "$FOAMY_OUT/started" ]; then : > "$FOAMY_OUT/started"; hold start || held start; fi
     echo '{"ok":true,"error":"","moduleId":7,"peers":[{"name":"Kitchen","address":"192.0.2.39"},{"name":"Hall","address":"192.0.2.40"}]}' ;;
@@ -363,11 +368,16 @@ case "$1 $2" in
       invalid) echo '{"state":"ok","details":"","commands":[ALLOW],"record":{"state":"invalid","path":"RECORD","details":"fake helper: not a record","revision":"","commands":[]}}'; exit 1 ;;
       hang) exec sleep 30 ;;
       held) hold help2 || held help2; echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}' ;;
+      session-end)
+        echo held > "$FOAMY_OUT/session-help"
+        hold session-end || held session-end
+        echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}' ;;
       gone) hold help3 || held help3; exit 127 ;;
       crash) echo '{"state":"ok","details":"","commands":[ALLOW],"record":'"$none"'}'; exit 3 ;;
       retained) echo '{"state":"ok","details":"","commands":[TAGGED],"record":{"state":"rules","path":"RECORD","recoveryPath":"/fake/state/.firewall-forget/saved","details":"","revision":"REVISION","commands":[DELETE]}}' ;;
       *) echo '{"state":"ok","details":"","commands":[TAGGED],"record":{"state":"rules","path":"RECORD","details":"","revision":"REVISION","commands":[DELETE]}}' ;;
     esac ;;
+  "firewall-help ") echo '{"state":"nopeers","details":"","commands":[],"record":'"$none"'}' ;;
   *) echo '{"ok":false,"error":"fake helper: unexpected call"}'; exit 1 ;;
 esac
 """
@@ -416,10 +426,11 @@ STOP = "airplay|stop|--skip-restore"
 PEERS = "--peer|192.0.2.39|--peer|192.0.2.40"
 HELP = "firewall-help|" + PEERS
 FORGET = "firewall-help|--forget|--revision|" + REVISION
-# Without the startup `airplay|status`. A second select sent while one runs
+# A second select sent while one runs
 # must not show up, and the firewall help runs only for an opened entry. The last stop is the one the service
 # sends when the scene removes its only panel.
 HELPER_CALLS = [
+    "airplay|status",
     START,
     STOP,
     START,
@@ -465,6 +476,14 @@ HELPER_CALLS = [
     # is closed. Then the entry opened a last time.
     HELP,
     HELP,
+    # Failed and interrupted AirPlay status checks preserve the open help.
+    "airplay|status",
+    "airplay|status",
+    # Confirmed inactivity invalidates a held lookup, then reads without peers.
+    HELP,
+    "airplay|status",
+    "firewall-help",
+    START,
     "airplay|select|--|raop_sink.gone",
     "airplay|select|--local-name|alsa_output.usb",
     "airplay|select|--|raop_sink.garbage",
@@ -535,16 +554,15 @@ def run_helper(mode):
         shutil.rmtree(plugin / "bin")
     (r.root / "plugin").symlink_to(plugin, target_is_directory=True)
     r.env.update(FOAMY_MODE=mode, FOAMY_FAKE_ERROR=FAKE_ERROR)
+    (r.out / "session-help").touch()
     r.run(60)
     failures = r.failures() + elevated(r, HELPER_COPIES if mode == "helper" else [])
     log = r.out / "helper.log"
     expected = HELPER_CALLS if mode == "helper" else []
     # The stop after the panel is gone runs detached: it can land after qs quit.
-    harness.wait_for(lambda: [call for call in lines(log) if call != "airplay|status"] == expected, 5)
+    harness.wait_for(lambda: lines(log) == expected, 5)
     calls = lines(log)
-    status = [call for call in calls if call == "airplay|status"]
-    rest = [call for call in calls if call != "airplay|status"]
-    if len(status) != (1 if expected else 0) or rest != expected:
+    if calls != expected:
         failures.append(f"FOAMY FAIL helper calls: {calls}")
     if mode == "helper" and f"Foamy Audio AirPlay: {CHANGED_CAUSE}" not in r.log:
         failures.append("FOAMY FAIL the cause of a choice that failed after the output changed is not in the log")
