@@ -142,6 +142,12 @@ ShellRoot {
       shell.check(false, "writing the release file failed: " + FileViewError.toString(error))
     }
   }
+  FileView {
+    id: heldSessionHelp
+    path: Quickshell.env("FOAMY_OUT") + "/session-help"
+    watchChanges: true
+    onFileChanged: reload()
+  }
   // Lets a held helper call answer: only after the scene has acted on the
   // state that call shows, so the order never depends on the machine's speed.
   function release(gate) {
@@ -668,14 +674,60 @@ ShellRoot {
         until(function () {
           return shell.helpSettled("ok")
         }, 10000, function () {
-          panel.closeSettings()
-          eq(help.expanded, false, "leaving Settings closes the troubleshooting entry")
-          choose("wireless", {
-            name: "raop_sink.gone"
-          }, "error", speakerGone)
+          failedStatus("failed", () => failedStatus("interrupted", endedDuringLookup))
         }, "the entry opened once more has its command")
       }, "a lookup that waits when the entry closes does not start")
     }, "the held lookup runs")
+  }
+
+  function failedStatus(kind, done) {
+    answer("status:" + kind)
+    service.beginAirplayOperation("observe", ["status"])
+    until(() => !service.airplayBusy, 10000, function () {
+      eq(service.airplayDiscoveryActive, true, kind + " status preserves the active discovery session")
+      eq(service.airplayPeers.length, 2, kind + " status preserves the two peers")
+      eq(JSON.stringify(service.selectedAirplayNames), "[\"raop_sink.kitchen\"]", kind + " status preserves the selected speaker")
+      eq(count("audioFirewallCommand"), 1, kind + " status preserves the displayed command")
+      done()
+    }, kind + " status settles")
+  }
+
+  function endedDuringLookup() {
+    answer("help:session-end")
+    answer("status:inactive")
+    help.toggle()
+    help.toggle()
+    commandHistory = []
+    until(() => service.firewallHelpBusy && heldSessionHelp.text() === "held\n", 10000, function () {
+      service.beginAirplayOperation("observe", ["status"])
+      until(() => !service.airplayBusy, 10000, function () {
+        eq(service.airplayDiscoveryActive, false, "a successful inactive reply ends the session")
+        eq(service.airplayPeers.length, 0, "confirmed inactivity clears the speakers")
+        eq(service.selectedAirplayNames.length, 0, "confirmed inactivity clears the selected speaker")
+        eq(service.firewallHelpState, "checking", "help is refreshed for the ended session")
+        release("session-end")
+        until(() => !service.firewallHelpBusy && service.firewallHelpState !== "checking", 10000, reopenAfterEnd, "the held lookup and its replacement settle")
+      }, "the inactive status settles while help is held")
+    }, "a lookup for the old speakers is held")
+  }
+
+  function reopenAfterEnd() {
+    eq(service.firewallHelpState, "nopeers", "the replacement lookup has no peers")
+    eq(count("audioFirewallCommand"), 0, "no scoped command shows after the session ends")
+    eq(count("audioFirewallCommandForm"), 1, "the command form shows without peers")
+    check(commandHistory.every(entry => entry === "[]"), "the old lookup's command never returned: " + commandHistory.join(" "))
+    answer("help:plain")
+    panel.closeSettings()
+    eq(help.expanded, false, "leaving Settings closes the troubleshooting entry")
+    panel.close()
+    until(() => !service.wanted && !service.airplayBusy, 10000, function () {
+      panel.open()
+      until(() => service.airplayDiscoveryActive && service.airplayPeers.length === 2 && !service.airplayBusy && view !== null, 10000, function () {
+        choose("wireless", {
+          name: "raop_sink.gone"
+        }, "error", speakerGone)
+      }, "a reopened panel discovers peers for a new session")
+    }, "the panel releases the ended session")
   }
 
   // d. Replies to a choice: a refusal, a local output, invalid data, a

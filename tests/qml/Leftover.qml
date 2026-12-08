@@ -96,7 +96,7 @@ ShellRoot {
       properties: {}
     }), false, "nothing left to stop")
     service.sink = null
-    service.applyAirplayStatus('{"ok":true,"active":true}')
+    service.applyAirplayStatus(0, '{"ok":true,"active":true}')
     lateSink.ready = false
     lateSink.name = "living-room"
     service.sink = lateSink
@@ -124,7 +124,7 @@ ShellRoot {
 
   function requestScan() {
     service.sink = null
-    service.applyAirplayStatus('{"ok":true,"active":true}')
+    service.applyAirplayStatus(0, '{"ok":true,"active":true}')
     member.demanding = true
     wait.waitFor(function () {
       return !shell.service.airplayDiscoveryActive && shell.service.airplayScanState === "empty"
