@@ -818,6 +818,95 @@ def run_source_availability(mode="cache"):
     return ok
 
 
+MIC_METER_PIPEWIRE = """context.properties = { core.daemon = true core.name = pipewire-0 }
+context.spa-libs = { support.* = support/libspa-support audio.convert.* = audioconvert/libspa-audioconvert }
+context.modules = [
+ { name = libpipewire-module-protocol-native }
+ { name = libpipewire-module-spa-node-factory }
+ { name = libpipewire-module-adapter }
+ { name = libpipewire-module-metadata }
+ { name = libpipewire-module-access args = { access.socket = { pipewire-0 = unrestricted } } }
+]
+context.objects = [
+ { factory = adapter args = { factory.name = support.null-audio-sink media.class = Audio/Source node.name = alsa_input.stereo audio.channels = 2 audio.position = [ FL FR ] adapter.auto-port-config = { mode = dsp monitor = true position = preserve } } }
+ { factory = adapter args = { factory.name = support.null-audio-sink media.class = Audio/Source node.name = bluez_input.no_map audio.channels = 1 adapter.auto-port-config = { mode = dsp monitor = true position = preserve } } }
+ { factory = adapter args = { factory.name = support.null-audio-sink media.class = Audio/Source node.name = bluez_input.stall audio.channels = 1 audio.position = [ MONO ] adapter.auto-port-config = { mode = dsp monitor = true position = preserve } } }
+ { factory = adapter args = { factory.name = support.null-audio-sink media.class = Audio/Source node.name = alsa_input.mono audio.channels = 1 audio.position = [ MONO ] adapter.auto-port-config = { mode = dsp monitor = true position = preserve } } }
+ { factory = adapter args = { factory.name = support.null-audio-sink media.class = Audio/Source node.name = alsa_input.nocpu audio.channels = 1 audio.position = [ MONO ] adapter.auto-port-config = { mode = dsp monitor = true position = preserve } } }
+ { factory = metadata args = { metadata.name = default metadata.values = [
+    { key = default.audio.source type = "Spa:String:JSON" value = { "name": "alsa_input.stereo" } }
+ ] } }
+]
+"""
+
+MIC_METER_HELPER = """#!/bin/sh
+HOLD
+if [ "$1" = airplay ]; then
+  echo '{"ok":true,"active":false,"error":"","peers":[],"selectedNames":[]}'
+  exit 0
+fi
+[ "$1" = microphone-peak ] || exit 1
+shift
+[ "$1" = --passive ] && shift
+[ "$1" = -- ] && shift
+target=$1
+case "$target" in
+  bluez_input.stall)
+    printf 'started\\n' > "$FOAMY_OUT/stall-started"
+    hold fail-stall || exit 1
+    echo "Microphone level unavailable: microphone capture timed out" >&2
+    exit 1 ;;
+  alsa_input.mono)
+    printf '0.420000\\n'
+    hold drop-mono || exit 1
+    echo "Microphone level unavailable: microphone capture ended" >&2
+    exit 1 ;;
+  alsa_input.nocpu)
+    exit 127 ;;
+  *)
+    exit 1 ;;
+esac
+""".replace("HOLD", HOLD, 1)
+
+
+def run_mic_meter():
+    """tests/qml/MicMeter.qml: hide unavailable mic meter bar and Input section error."""
+    r = harness.Run(
+        harness.test_host(),
+        (PLUGIN / "tests/qml/MicMeter.qml").read_text(),
+        plugin=None,
+        prefix="fa-mm-meter-",
+        fakebin=fakebin(),
+    )
+    plugin = hostenv.fake_helper_plugin(PLUGIN, r.base / "plugin-copy", "foamy-audio-helper", MIC_METER_HELPER)
+    (r.root / "plugin").symlink_to(plugin, target_is_directory=True)
+    config = r.base / "mic-meter.conf"
+    config.write_text(MIC_METER_PIPEWIRE)
+    socket = Path(r.env["XDG_RUNTIME_DIR"]) / "pipewire-0"
+    r.env["PIPEWIRE_REMOTE"] = str(socket)
+    daemon_env = {key: r.env[key] for key in ("HOME", "XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR")}
+    daemon_env["PIPEWIRE_CONFIG_DIR"] = str(r.base)
+    with hostenv.ProcessGroup(["/usr/bin/pipewire", "-c", config.name], env=daemon_env) as server:
+        if not harness.wait_for(socket.is_socket, 5, stop=lambda: server.exit_status() is not None):
+            r.cleanup()
+            print("FAIL private PipeWire did not start for mic meter test")
+            return False
+        r.run(60)
+    failures = r.failures() + elevated(r)
+    if r.host_commands():
+        failures.append(f"FOAMY FAIL host commands ran without a fake: {r.host_commands()}")
+    result = next(
+        (line.split("FOAMY RESULT ", 1)[1] for line in r.log.splitlines() if "FOAMY RESULT" in line), "no result"
+    )
+    ok = "FOAMY DONE" in r.log and not failures
+    print(f"{'PASS' if ok else 'FAIL'} runtime mic meter: {result}")
+    if not ok:
+        print("\n".join("    " + line for line in (failures or r.log.splitlines()[-40:])))
+    else:
+        r.cleanup()
+    return ok
+
+
 if __name__ == "__main__":
     host = harness.test_host()
     cases = [(host, "en"), (host, "no"), (host, "ar")]
@@ -825,6 +914,7 @@ if __name__ == "__main__":
         run_leftover(),
         run_source_availability("cache"),
         run_source_availability("live"),
+        run_mic_meter(),
         run_discovery_failure("interrupted"),
         run_discovery_failure("interrupted-close"),
         run_discovery_failure("nonzero"),

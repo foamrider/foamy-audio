@@ -8,7 +8,7 @@ Item {
   id: preview
   required property QtObject bar
   required property Item anchorItem
-  property var previewStates: ["default", "wireless", "empty", "settings", "settings-help", "settings-help-earlier", "settings-help-empty", "settings-help-error", "cursor-volume"]
+  property var previewStates: ["default", "meter-unavailable", "wireless", "empty", "settings", "settings-help", "settings-help-earlier", "settings-help-empty", "settings-help-error", "cursor-volume"]
   property string previewState: "default"
   readonly property var popup: previewPopup
 
@@ -63,7 +63,7 @@ Item {
     readonly property bool airplayStopping: false
     readonly property bool airplaySelecting: false
     readonly property real inputPeak: 0.55
-    readonly property string inputMeterError: ""
+    readonly property bool inputMeterAvailable: state !== "meter-unavailable"
     readonly property bool showPercentage: true
     readonly property bool saving: false
     readonly property string settingsError: ""
