@@ -239,6 +239,8 @@ Singleton {
     // A recheck may finish after the new default has already bound.
     if (airplayOperation === "observe" && airplaySession === "active")
       airplayOperation = "observeWithOutputChange"
+    else if (airplayOperation === "follow")
+      airplayOperation = "followWithOutputChange"
     else if (airplayOperation === "stop")
       airplayOperation = "stopWithOutputChange"
     routeReadySink()
@@ -257,8 +259,7 @@ Singleton {
     if (wanted) {
       // Observing another client's switch must never set the default.
       airplayError = ""
-      airplaySelectProc.command = airplayCommand(["select", "--follow-default"])
-      airplaySelectProc.running = true
+      beginAirplayOperation("follow", ["select", "--follow-default"])
     } else
       stopAirplayDiscovery("--follow-default")
   }
@@ -454,6 +455,8 @@ Singleton {
   //   ""           none
   //   "observe"    status at startup, or when a popup opens on an active session
   //   "observeWithOutputChange"  recheck after the default changed; settle using the current output
+  //   "follow"     remember a local switch made outside the panel
+  //   "followWithOutputChange"  a later switch needs one fresh observation
   //   "start"      a scan
   //   "reconcile"  status after a start that ended without saying whether
   //                it left a session
@@ -475,7 +478,7 @@ Singleton {
   property var selectedAirplayNames: []
   readonly property bool airplayBusy: airplayOperation !== "" || airplaySelectProc.running
   readonly property bool airplayStopping: airplayOperation === "stop" || airplayOperation === "stopWithOutputChange" || airplayScanState === "stopping"
-  readonly property bool airplaySelecting: airplaySelectProc.running || airplayStopping
+  readonly property bool airplaySelecting: airplaySelectProc.running || airplayStopping || airplayOperation === "follow" || airplayOperation === "followWithOutputChange"
   readonly property bool airplayScanning: airplayOperation === "start" || airplayScanState === "scanning" || (wanted && airplayScanRequested && !airplayStopping)
 
   onDemandedChanged: {
@@ -628,7 +631,14 @@ Singleton {
       applyAirplayStop(code, raw, operation === "stopWithOutputChange")
     else if (generation !== airplaySessionGeneration)
       advanceAirplaySession()
-    else if (operation === "reconcile")
+    else if (operation === "follow" || operation === "followWithOutputChange") {
+      applyAirplaySelection(code, raw)
+      if (airplayScanState === "error")
+        airplayScanRequested = false
+      if (operation === "followWithOutputChange")
+        routeReadySink()
+      advanceAirplaySession()
+    } else if (operation === "reconcile")
       applyAirplayRecovery(code, raw)
     else
       applyAirplayStatus(code, raw, operation === "observeWithOutputChange")
@@ -824,7 +834,7 @@ Singleton {
       finish(-1, "")
   }
 
-  // Every status, start and stop: one at a time (airplayOperation).
+  // Serialize observations of the default with session changes.
   DiscoveryProcess {
     id: airplaySessionProc
     // airplaySessionGeneration when the call began.
@@ -843,6 +853,24 @@ Singleton {
       advanceAirplaySession()
   }
 
+  function applyAirplaySelection(code, raw) {
+    var payload = parseAirplayPayload(raw)
+    if (code !== 0 || payload.ok !== true) {
+      airplayError = String(payload.error || "Could not change output.")
+      airplayScanState = "error"
+      // A select that failed after the output changed names the speakers
+      // that play now: the next tick in a group builds on them.
+      if (Array.isArray(payload.selectedNames))
+        selectedAirplayNames = payload.selectedNames
+      // The shown text is a fixed catalog text; its cause goes to the log.
+      if (typeof payload.details === "string" && payload.details !== "")
+        console.warn("Foamy Audio AirPlay:", payload.details)
+      return
+    }
+    selectedAirplayNames = payload.selectedNames || []
+    airplayScanState = "results"
+  }
+
   Process {
     id: airplaySelectProc
     stdout: StdioCollector {
@@ -853,23 +881,9 @@ Singleton {
       root.airplayExited(code)
       if (root.airplayHelperUnavailable)
         return
+      root.applyAirplaySelection(code, airplaySelectOutput.text)
       if (!root.wanted)
         Qt.callLater(root.reconcileClosedSelection)
-      var payload = root.parseAirplayPayload(airplaySelectOutput.text)
-      if (code !== 0 || payload.ok !== true) {
-        root.airplayError = String(payload.error || "Could not change output.")
-        root.airplayScanState = "error"
-        // A select that failed after the output changed names the speakers
-        // that play now: the next tick in a group builds on them.
-        if (Array.isArray(payload.selectedNames))
-          root.selectedAirplayNames = payload.selectedNames
-        // The shown text is a fixed catalog text; its cause goes to the log.
-        if (typeof payload.details === "string" && payload.details !== "")
-          console.warn("Foamy Audio AirPlay:", payload.details)
-        return
-      }
-      root.selectedAirplayNames = payload.selectedNames || []
-      root.airplayScanState = "results"
     }
   }
 

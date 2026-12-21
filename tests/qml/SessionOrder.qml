@@ -194,6 +194,24 @@ ShellRoot {
   }
 
   function closeWhileBinding() {
+    if (order === "local-during-follow") {
+      bindingSink.name = "foamy_airplay_group_123"
+      bindingSink.ready = true
+      service.sink = bindingSink
+      changeDuringRecheck(function () {
+        until(() => service.airplaySelecting, function () {
+          service.sink = {
+            name: "alsa_output.second",
+            ready: true,
+            properties: {}
+          }
+          release("follow")
+          release("stop1")
+          finishRecheck()
+        }, "group cleanup holds the first local observation")
+      })
+      return
+    }
     if (order === "select-failure" || order === "local-during-select") {
       bindingSink.name = "raop_sink.kitchen"
       service.selectAirplaySink(bindingSink)

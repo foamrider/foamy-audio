@@ -670,6 +670,9 @@ case "$1 $2" in
     esac
     echo "{\\"ok\\":true,\\"active\\":$active,\\"error\\":\\"\\",\\"peers\\":[],\\"selectedNames\\":[]}" ;;
   "airplay select")
+    if [ "$FOAMY_RECHECK_ORDER" = local-during-follow ]; then
+      hold follow || held follow
+    fi
     if [ "$FOAMY_RECHECK_ORDER" = local-during-select ]; then
       hold select || held select
       echo '{"ok":true,"selectedNames":["raop_sink.kitchen"]}'
@@ -725,7 +728,7 @@ def run_session_order(order=""):
     expected = SESSION_CALLS
     if order:
         expected = ["airplay|status", START, "airplay|status"]
-        if order == "disconnect":
+        if order in ("disconnect", "local-during-follow"):
             expected = ["airplay|status", START]
         if order in ("still-playing", "local-during-stop", "reopen-during-stop"):
             expected = ["airplay|status", START, STOP]
@@ -733,6 +736,8 @@ def run_session_order(order=""):
             expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen"]
         if order in ("local-first", "local-second", "reopen-during-stop"):
             expected.append("airplay|select|--follow-default")
+        if order == "local-during-follow":
+            expected.extend(["airplay|select|--follow-default"] * 2)
         follow = order in ("local-during-stop", "local-during-select")
         expected.append("airplay|stop|--follow-default" if follow else STOP)
     log = r.out / "helper.log"
@@ -948,6 +953,7 @@ if __name__ == "__main__":
                 "local-during-stop",
                 "reopen-during-stop",
                 "local-during-select",
+                "local-during-follow",
                 "select-failure",
             )
         ),
