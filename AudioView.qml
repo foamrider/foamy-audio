@@ -394,12 +394,11 @@ PanelKeyCatcher {
         expanded: view.inputExpanded
         empty: view.audio.displayAudioSources.length === 0
         emptyText: FoamyI18n.t("No input devices")
-        errorText: view.audio.inputMeterError ? FoamyI18n.t(view.audio.inputMeterError) : ""
         Repeater {
           model: view.inputExpanded ? view.audio.displayAudioSources : []
           Device {
             kind: "source"
-            showLevelMeter: true
+            showLevelMeter: view.audio.inputMeterAvailable === true
             level: view.audio.inputMuted ? 0 : view.audio.inputPeak
             levelDescription: FoamyI18n.t("Microphone level")
           }

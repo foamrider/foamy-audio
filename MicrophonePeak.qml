@@ -20,13 +20,15 @@ Item {
   readonly property bool useHelper: passive || !stereo
   readonly property string requestedKey: enabled && source && channels.length > 0 && useHelper && channelMap ? source.name + "|" + channelMap + "|" + passive : ""
   readonly property string error: failure || (helperUnavailable && enabled && useHelper ? FoamyNative.UNAVAILABLE_TEXT : "") || (enabled && channels.length > 0 && useHelper && !channelMap ? "Microphone level unavailable" : "")
+  readonly property bool available: enabled && !!source && channels.length > 0 && (!useHelper || (!!requestedKey && helperReady && !helperUnavailable && !failure))
   readonly property real peak: !enabled || !source || !source.audio || source.audio.muted ? 0 : !useHelper ? nativeMeter.peak : Math.min(1, fallbackPeak / Math.max(0.0001, source.audio.volume))
   property real fallbackPeak: 0
+  property bool helperReady: false
   property string failure: ""
   property string launchedKey: ""
   property string failedKey: ""
   property bool stopping: false
-  // No helper for this CPU (exit 126/127): the meter says so and never relaunches.
+  // No helper for this CPU (exit 126/127): the meter stays hidden and never relaunches.
   property bool helperUnavailable: false
   // The start of the running helper's stderr, for the log; the meter runs for
   // as long as the popup is open, so nothing past stderrLimit is kept.
@@ -40,6 +42,7 @@ Item {
 
   onRequestedKeyChanged: {
     fallbackPeak = 0
+    helperReady = false
     failure = ""
     failedKey = ""
     reconcile.restart()
@@ -77,8 +80,10 @@ Item {
     stdout: SplitParser {
       onRead: function (data) {
         var level = Number(data)
-        if (root.launchedKey === root.requestedKey && data.trim() && isFinite(level) && level >= 0 && level <= 1)
+        if (capture.running && !root.stopping && root.launchedKey === root.requestedKey && data.trim() && isFinite(level) && level >= 0 && level <= 1) {
           root.fallbackPeak = level
+          root.helperReady = true
+        }
       }
     }
     // Chunks as they arrive (no split), so only stderrLimit is ever kept.
@@ -88,8 +93,15 @@ Item {
         root.keepStderr(data)
       }
     }
+    onRunningChanged: {
+      if (!running) {
+        root.fallbackPeak = 0
+        root.helperReady = false
+      }
+    }
     onExited: function (exitCode) {
       root.fallbackPeak = 0
+      root.helperReady = false
       if (FoamyNative.unavailable(exitCode)) {
         root.helperUnavailable = true
         console.warn("Foamy Audio microphone meter: " + FoamyNative.UNAVAILABLE_TEXT)

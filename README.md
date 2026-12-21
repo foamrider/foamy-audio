@@ -18,7 +18,7 @@ Omarchy 4.5 or 4.6.
 Requires PipeWire (with `pipewire-pulse` for `pactl`). AirPlay, the firewall
 command in Troubleshooting and the microphone meter for non-stereo inputs run a bundled static
 helper, `bin/<arch>/foamy-audio-helper`, for x86_64 and aarch64; on other
-CPUs they say the helper isn't available.
+CPUs AirPlay and Troubleshooting say the helper isn't available and the microphone meter stays hidden.
 
 Optional:
 
@@ -128,7 +128,8 @@ use `pw-record` with the input's channel map (8 kHz for inputs with more than
 8 channels). Capture runs only while the panel is open; only level numbers
 leave the helper and no audio is saved or sent. During AirPlay the meter
 captures passively, so opening the panel does not wake the microphone and
-disturb the playback clock.
+disturb the playback clock. When metering is unavailable for the active input,
+the level bar is hidden.
 
 Language follows **Omarchy → Setup → Language** on Omarchy 4.5 (English and
 Norwegian catalogs; right-to-left languages mirror the panel).

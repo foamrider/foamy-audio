@@ -134,7 +134,7 @@ FoamyCursorSurface {
       }
     }
     // Every row with a volume keeps the meter's slot, so the percentages of
-    // all sections line up; only the selected input shows the meter.
+    // all sections line up; only the selected input shows the meter when available.
     Rectangle {
       visible: root.levelVisible || root.volumeVisible
       opacity: root.levelVisible ? 1 : 0
