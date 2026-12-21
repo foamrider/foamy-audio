@@ -5,8 +5,10 @@
 //! ```text
 //! foamy-audio-helper airplay start [--restore-id ID] [--restore-name NAME]
 //! foamy-audio-helper airplay stop [--restore-id ID] [--restore-name NAME] [--skip-restore]
+//! foamy-audio-helper airplay stop --follow-default
 //! foamy-audio-helper airplay status
 //! foamy-audio-helper airplay select [NAME…] [--local-name NAME]
+//! foamy-audio-helper airplay select --follow-default
 //! foamy-audio-helper firewall-help [--peer ADDRESS]… | --forget --revision REVISION
 //! foamy-audio-helper microphone-peak TARGET CHANNELS [--passive]
 //! ```
@@ -47,14 +49,13 @@
 //!   first is an integer is a discovery module. The remembered `moduleId` if
 //!   listed, else the first listed, else, when
 //!   `/usr/lib/pipewire-0.3/libpipewire-module-raop-discover.so` is a file,
-//!   `pactl load-module module-raop-discover` (its stdout is the id). The
-//!   helper never unloads a discovery module, its own included: it stays
-//!   loaded until PipeWire restarts (pipewire-pulse reuses freed module
-//!   numbers, so an unload by number could hit another client's module).
-//!   The state below is then saved with no peers, so a scan that cannot
-//!   run, or a helper stopped during it, leaves a session for a later
-//!   `stop`; if that save fails, its error (exit 1) and no session. A scan
-//!   failure replies `{"ok":false,"active":true,"error":…}` exit 1, so the
+//!   `pactl load-module module-raop-discover foamy.session=<tag>` (its
+//!   stdout is the id). Before loading, save a random 128-bit `moduleTag`
+//!   in the session so an interrupted load can be found by its argument.
+//!   Once known, the id must also match. Replies omit the tag.
+//!   Save the session with no peers before the scan so a later `stop` can
+//!   clean up after a failed or interrupted scan. A scan failure replies
+//!   `{"ok":false,"active":true,"error":…}` exit 1, so the
 //!   panel can end the session when its popup closes. Then
 //!   `avahi-browse -rtp _raop._tcp` (a nonzero exit is no peers). The state
 //!   becomes `{moduleId, restoreId, restoreName,
@@ -76,17 +77,26 @@
 //!   `vendor` `"Sonos"` for a `sonos-` host; `model` the TXT `am`. One peer
 //!   per lowercased service name, the IPv4 record preferred, first-seen order:
 //!   `{name, hostname, address, port, vendor, model}`.
-//! - `stop`: unless `--skip-restore`, route to `--restore-name` or the
-//!   remembered `restoreName` (see routing); remove our group, then the
-//!   pending groups (both below); then the state file is removed. The
-//!   discovery module stays loaded. Reply `{"ok", "error", "restoreName"}`,
-//!   exit 0, or 1 when the state file cannot be removed.
-//!   A record from 1.3.0 or earlier also has a boolean `owned`; it is read
-//!   and dropped.
-//! - `status`: `{"ok":true,"active":<remembered moduleId is listed>,
+//! - `stop`: route to `--restore-name` or the remembered `restoreName`
+//!   (see routing). With `--skip-restore` leave routing alone. With
+//!   `--follow-default` move apps to the current local output without
+//!   setting the default. Both modes recheck the output under the lock.
+//!   If the default is AirPlay or unknown, keep the session and include
+//!   `"active":true` in the success reply. Otherwise remove our group, then
+//!   the pending groups (both below). Unload only a freshly listed discovery
+//!   module matching our tag and any recorded id, then clear the state.
+//!   A legacy `owned` flag cannot prove ownership and is dropped.
+//!   Reply `{"ok", "error", "restoreName"}`, exit 0 on success.
+//! - `status`: `{"ok":true,"active":<session module is listed>,
 //!   "error":"",…state}`; a remembered session that is not active is
 //!   removed (state file deleted). Listing failed: `{"ok":false,
 //!   "active":false,"error":…}` exit 1.
+//! - `select --follow-default` follows an external switch while the panel
+//!   is open. Like `stop --follow-default`, it moves app streams to
+//!   `@DEFAULT_SINK@` and checks the default again after the moves. It
+//!   remembers a confirmed local output and releases the old group, keeping
+//!   discovery. If AirPlay is selected or the output is unknown, it returns
+//!   the saved selection without changing the session or the system default.
 //! - `select NAME…` routes to one `raop_sink.*` speaker, or to a new
 //!   `pactl load-module module-combine-sink sink_name=foamy_airplay_group_<random decimal>
 //!   sinks=<a,b,…> latency_compensate=true

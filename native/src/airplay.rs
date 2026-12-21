@@ -88,26 +88,39 @@ fn parse(args: Vec<OsString>) -> Result<(String, py::Args), Outcome> {
             help.help = true;
             Ok(help)
         }
-        "start" | "stop" => py::parse(
+        "start" => py::parse(rest, &["--restore-id", "--restore-name"], &[]),
+        "stop" => py::parse(
             rest,
             &["--restore-id", "--restore-name"],
-            &["--skip-restore"],
+            &["--skip-restore", "--follow-default"],
         )
         .and_then(|args| {
-            if command == "start" && args.flag("--skip-restore") {
-                Err(py::Usage("unrecognized arguments: --skip-restore".into()))
+            if args.flag("--follow-default")
+                && (args.flag("--skip-restore")
+                    || args.value("--restore-name").is_some()
+                    || args.value("--restore-id").is_some())
+            {
+                Err(py::Usage(
+                    "--follow-default takes no restore options".into(),
+                ))
             } else {
                 Ok(args)
             }
         }),
         "status" => py::parse(rest, &[], &[]),
-        "select" => py::parse(rest, &["--local-name"], &[]),
+        "select" => py::parse(rest, &["--local-name"], &["--follow-default"]),
         _ => Err(py::Usage("argument command: invalid choice".into())),
     };
     match parsed {
         Ok(args) if !args.help && command != "select" && !args.positional.is_empty() => Err(usage(
             &format!("unrecognized arguments: {}", args.positional.join(" ")),
         )),
+        Ok(args)
+            if args.flag("--follow-default")
+                && (args.value("--local-name").is_some() || !args.positional.is_empty()) =>
+        {
+            Err(usage("--follow-default takes no output names"))
+        }
         Ok(args) => Ok((command, args)),
         Err(py::Usage(message)) => Err(usage(&message)),
     }
@@ -129,12 +142,8 @@ fn dispatch(command: &str, args: &py::Args) -> Outcome {
             &path,
             Path::new(MODULE_PATH),
         ),
-        "stop" => stop(
-            args.value("--restore-name").unwrap_or(""),
-            args.flag("--skip-restore"),
-            &mut runner,
-            &path,
-        ),
+        "stop" => stop(args, &mut runner, &path),
+        "select" if args.flag("--follow-default") => follow_selection(&mut runner, &path),
         "select" => select(
             &args.positional,
             args.value("--local-name").unwrap_or(""),
@@ -213,14 +222,13 @@ fn local_output_name(name: &str) -> bool {
 fn valid_state(state: &State) -> bool {
     let id = |value: &Value| value.as_u64().is_some_and(|v| u32::try_from(v).is_ok());
     let text = |value: &Value| value.as_str().is_some_and(|s| !s.contains('\0'));
-    // Discovery writers save moduleId, peers and the restore fields together.
-    // Select can also write a routing record before discovery starts. Records
-    // from 1.3.0 and earlier also carry a boolean `owned` with discovery;
-    // read_state drops it.
-    let discovery = state.contains_key("moduleId");
+    // A pending load has a tag before pactl returns its module number.
+    // Select can also write a routing record before discovery starts.
+    let tagged = state.contains_key("moduleTag");
+    let discovery = state.contains_key("moduleId") || tagged;
     let restore = state.contains_key("restoreName");
     let group = state.contains_key("groupName");
-    if (state.contains_key("owned") && !discovery)
+    if (state.contains_key("owned") && (!discovery || tagged))
         || state.contains_key("peers") != discovery
         || (discovery && !restore)
         || (restore
@@ -239,6 +247,12 @@ fn valid_state(state: &State) -> bool {
     }
     state.iter().all(|(key, value)| match key.as_str() {
         "moduleId" | "groupModuleId" => id(value),
+        "moduleTag" => value.as_str().is_some_and(|tag| {
+            tag.len() == 32
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        }),
         "owned" => value.is_boolean(),
         "groupName" => value.as_str().is_some_and(valid_group_name),
         "selectedNames" => value.as_array().is_some_and(|names| {
@@ -280,6 +294,7 @@ fn read_state(path: &Path) -> Result<State, String> {
         matches!(
             key.as_str(),
             "moduleId"
+                | "moduleTag"
                 | "owned"
                 | "restoreId"
                 | "restoreName"
@@ -292,15 +307,14 @@ fn read_state(path: &Path) -> Result<State, String> {
     if !valid_state(&state) {
         return Err(invalid());
     }
-    // Foamy never unloads discovery, so an earlier version's ownership flag
-    // means nothing now.
+    // A legacy ownership flag cannot distinguish a reused module number.
     state.remove("owned");
     Ok(state)
 }
 
 fn write_state(path: &Path, state: &State) -> Result<(), String> {
     if state.is_empty() {
-        // Rolling back a select started without a session restores absence.
+        // Rolling back an operation started without a session restores absence.
         return remove_state(path).map_err(|error| error.to_string());
     }
     if !valid_state(state) {
@@ -352,17 +366,45 @@ fn parse_json(text: &str, what: &str) -> Result<Value, String> {
 
 // ---- parsing ---------------------------------------------------------------
 
-pub fn parse_module_ids(output: &str) -> Vec<i64> {
-    py::splitlines(output)
-        .into_iter()
-        .filter_map(|line| {
-            let fields: Vec<&str> = py::split_whitespace(line).collect();
-            if fields.len() < 2 || (fields[1] != PULSE_MODULE && fields[1] != PIPEWIRE_MODULE) {
-                return None;
+#[derive(Default)]
+struct DiscoveryModules {
+    first: Option<u32>,
+    current: Option<u32>,
+}
+
+fn parse_modules(output: &str, state: &State) -> DiscoveryModules {
+    let remembered = state.get("moduleId").and_then(Value::as_u64);
+    let tag = state
+        .get("moduleTag")
+        .and_then(Value::as_str)
+        .map(|tag| format!("foamy.session={tag}"));
+    let mut modules = DiscoveryModules::default();
+    for line in output.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(id) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(name @ (PULSE_MODULE | PIPEWIRE_MODULE)) = fields.next() else {
+            continue;
+        };
+        modules.first.get_or_insert(id);
+        // pipewire-pulse reuses freed numbers, even for another discovery
+        // module. Only our exact load argument also identifies a pending load.
+        let matches = match tag.as_deref() {
+            Some(arg) => {
+                name == PULSE_MODULE
+                    && remembered.is_none_or(|n| n == u64::from(id))
+                    && fields.next() == Some(arg)
+                    && fields.next().is_none()
             }
-            fields[0].parse::<u32>().ok().map(i64::from)
-        })
-        .collect()
+            None => remembered == Some(u64::from(id)),
+        };
+        if matches {
+            modules.current = Some(id);
+            break;
+        }
+    }
+    modules
 }
 
 /// Avahi's `\ddd` byte escapes, then UTF-8 with invalid bytes replaced.
@@ -518,13 +560,25 @@ fn discover(runner: &mut dyn Runner) -> Result<Vec<Value>, String> {
     }
 }
 
-fn module_ids(runner: &mut dyn Runner) -> Result<Result<Vec<i64>, String>, String> {
+fn discovery_modules(
+    runner: &mut dyn Runner,
+    state: &State,
+) -> Result<Result<DiscoveryModules, String>, String> {
     let result = runner.run(&["pactl", "list", "modules", "short"])?;
     Ok(if result.code != 0 {
         Err(last_line(&result, "Could not inspect PipeWire modules"))
     } else {
-        Ok(parse_module_ids(&result.stdout))
+        Ok(parse_modules(&result.stdout, state))
     })
+}
+
+fn remove_discovery(state: &State, runner: &mut dyn Runner) -> Result<(), String> {
+    if state.contains_key("moduleTag")
+        && let Some(id) = discovery_modules(runner, state)??.current
+    {
+        checked(runner, &["pactl", "unload-module", &id.to_string()])?;
+    }
+    Ok(())
 }
 
 fn route(name: &str, runner: &mut dyn Runner) -> Result<(), String> {
@@ -541,6 +595,10 @@ fn route(name: &str, runner: &mut dyn Runner) -> Result<(), String> {
     if !applied {
         return Err("The selected output did not become the default".into());
     }
+    move_streams(name, runner)
+}
+
+fn move_streams(name: &str, runner: &mut dyn Runner) -> Result<(), String> {
     let streams = parse_json(
         &checked(runner, &["pactl", "-f", "json", "list", "sink-inputs"])?,
         "invalid sink-input list",
@@ -608,12 +666,12 @@ fn remove_group(state: &State, runner: &mut dyn Runner) -> Result<(), String> {
 // separate list of owned groups across those writes, under the same lock.
 type Groups = BTreeMap<String, Option<u32>>;
 
-fn new_group_name() -> Result<String, String> {
+fn random_id() -> Result<u128, String> {
     let mut nonce = [0; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut nonce))
         .map_err(|error| error.to_string())?;
-    Ok(format!("{GROUP_PREFIX}{}", u128::from_ne_bytes(nonce)))
+    Ok(u128::from_ne_bytes(nonce))
 }
 
 fn valid_group_name(name: &str) -> bool {
@@ -694,10 +752,72 @@ fn clean_groups(state: &State, path: &Path, runner: &mut dyn Runner) -> Result<(
     remove_state(&path.with_added_extension("groups")).map_err(|error| error.to_string())
 }
 
+fn list_sinks(runner: &mut dyn Runner) -> Result<Vec<Value>, String> {
+    match parse_json(
+        &checked(runner, &["pactl", "-f", "json", "list", "sinks"])?,
+        "invalid sink list",
+    )? {
+        Value::Array(sinks) => Ok(sinks),
+        _ => Err("invalid sink list: not a list".into()),
+    }
+}
+
 fn sink_name(sink: &Value) -> Result<&str, String> {
     sink.get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| "invalid sink list: a sink has no name".to_string())
+}
+
+fn sink_index(sink: &Value) -> Result<u32, String> {
+    sink.get("index")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "invalid sink list: invalid sink index".into())
+}
+
+// Match Model.isAirplaySink even when a PipeWire rule renamed the speaker.
+// A default missing from the listing may still be binding.
+fn local_default(runner: &mut dyn Runner) -> Result<Option<(String, u32)>, String> {
+    let output = checked(runner, &["pactl", "get-default-sink"])?;
+    let name = output.to_ascii_lowercase();
+    if name.is_empty()
+        || name.starts_with(GROUP_PREFIX)
+        || name.contains("raop_sink")
+        || name.contains("raop-sink")
+    {
+        return Ok(None);
+    }
+    for sink in list_sinks(runner)? {
+        if sink_name(&sink)? != output {
+            continue;
+        }
+        let Some(props) = sink.get("properties").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        if ["device.api", "node.driver"].iter().any(|key| {
+            props
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("raop"))
+        }) || ["raop.ip", "raop.name"]
+            .iter()
+            .any(|key| props.get(*key).is_some_and(py::truthy))
+        {
+            return Ok(None);
+        }
+        return Ok(Some((output, sink_index(&sink)?)));
+    }
+    Ok(None)
+}
+
+fn follow_default(runner: &mut dyn Runner) -> Result<Option<(String, u32)>, String> {
+    if local_default(runner)?.is_none() {
+        return Ok(None);
+    }
+    // PipeWire resolves this per stream and clears the fixed target. A
+    // switch during the move must not pin apps to the previous default.
+    move_streams("@DEFAULT_SINK@", runner)?;
+    local_default(runner)
 }
 
 /// Whether `name` can go into `sinks=` unchanged. pactl joins the module
@@ -756,6 +876,23 @@ fn failed_after_routing(
     ))
 }
 
+fn follow_selection(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
+    let mut state = read_state(path)?;
+    if state.is_empty() {
+        return refuse("AirPlay discovery failed");
+    }
+    let Some((name, index)) = follow_default(runner)? else {
+        let names = state.get("selectedNames").and_then(Value::as_array);
+        return Ok((
+            json!({"ok": true, "error": "", "selectedNames": names.cloned().unwrap_or_default()}),
+            0,
+        ));
+    };
+    state.insert("restoreName".into(), name.as_str().into());
+    state.insert("restoreId".into(), index.to_string().into());
+    save_selection(state, &[], &name, State::new(), None, runner, path)
+}
+
 pub fn select(
     names: &[String],
     local_name: &str,
@@ -773,19 +910,21 @@ pub fn select(
     if !local_name.is_empty() && !names.is_empty() {
         return refuse("Choose a local output or AirPlay speakers, not both.");
     }
-    let sinks = parse_json(
-        &checked(runner, &["pactl", "-f", "json", "list", "sinks"])?,
-        "invalid sink list",
-    )?;
-    let sinks = sinks.as_array().ok_or("invalid sink list: not a list")?;
+    let sinks = list_sinks(runner)?;
     let mut sink_names = Vec::with_capacity(sinks.len());
-    for sink in sinks {
+    for sink in &sinks {
         sink_names.push(sink_name(sink)?);
     }
-    if !local_name.is_empty()
-        && (!local_output_name(local_name) || !sink_names.contains(&local_name))
-    {
-        return refuse("The local output is no longer available.");
+    if !local_name.is_empty() {
+        let Some(position) = sink_names.iter().position(|name| *name == local_name) else {
+            return refuse("The local output is no longer available.");
+        };
+        if !local_output_name(local_name) {
+            return refuse("The local output is no longer available.");
+        }
+        let index = sink_index(&sinks[position])?;
+        state.insert("restoreName".into(), local_name.into());
+        state.insert("restoreId".into(), index.to_string().into());
     }
     if names.iter().any(|name| {
         !sink_names
@@ -809,7 +948,7 @@ pub fn select(
     }
     let mut group = State::new();
     if names.len() > 1 {
-        let group_name = new_group_name()?;
+        let group_name = format!("{GROUP_PREFIX}{}", random_id()?);
         let mut groups = read_groups(path)?;
         // Save the request before pactl can create a group. Legacy sessions
         // record only their current group, which also needs to survive a swap.
@@ -849,6 +988,18 @@ pub fn select(
     if let Err(error) = route(&target, runner) {
         return Err(roll_back(error, Some(&previous), &group, runner));
     }
+    save_selection(state, &names, &target, group, Some(&previous), runner, path)
+}
+
+fn save_selection(
+    mut state: State,
+    names: &[String],
+    target: &str,
+    group: State,
+    previous: Option<&str>,
+    runner: &mut dyn Runner,
+    path: &Path,
+) -> Result<Outcome, String> {
     let recorded = state.clone();
     // Without a new group there is nothing to roll back, so the previous
     // group goes first: the file records it until it is unloaded, also when
@@ -861,38 +1012,26 @@ pub fn select(
         return failed_after_routing(
             "Output changed, but an earlier AirPlay group could not be removed.",
             error,
-            &names,
-            &target,
+            names,
+            target,
         );
     }
-    let saved = (|| {
-        state.remove("groupModuleId");
-        state.remove("groupName");
-        state.extend(group.clone());
-        state.insert("selectedNames".into(), json!(names));
-        if !local_name.is_empty() {
-            state.insert("restoreName".into(), local_name.into());
-            let index = sinks
-                .iter()
-                .find(|sink| sink.get("name").and_then(Value::as_str) == Some(local_name))
-                .and_then(|sink| sink.get("index"))
-                .ok_or("invalid sink list: the local output has no index")?;
-            state.insert("restoreId".into(), py::str_of(index).into());
-        }
-        write_state(path, &state)
-    })();
-    if let Err(error) = saved {
+    state.remove("groupModuleId");
+    state.remove("groupName");
+    state.extend(group.clone());
+    state.insert("selectedNames".into(), json!(names));
+    if let Err(error) = write_state(path, &state) {
         if group.is_empty() {
             return failed_after_routing(
                 "Output changed, but the AirPlay session could not be saved.",
                 error,
-                &names,
-                &target,
+                names,
+                target,
             );
         }
         // Nothing records the new group, so the select is undone: apps go
         // back to the previous output and the new group goes.
-        let error = roll_back(error, Some(&previous), &group, runner);
+        let error = roll_back(error, previous, &group, runner);
         // The save fails after the file was replaced when only syncing its
         // directory fails. The file then no longer records the previous
         // group, which is still loaded: record the previous state again.
@@ -906,7 +1045,7 @@ pub fn select(
     if !group.is_empty()
         && let Err(error) = remove_group(&recorded, runner)
     {
-        let error = roll_back(error, Some(&previous), &group, runner);
+        let error = roll_back(error, previous, &group, runner);
         // Apps went back to the previous output, and the previous group may
         // still be loaded: the state records it again.
         return Err(match write_state(path, &recorded) {
@@ -920,8 +1059,8 @@ pub fn select(
         return failed_after_routing(
             "Output changed, but an earlier AirPlay group could not be removed.",
             error,
-            &names,
-            &target,
+            names,
+            target,
         );
     }
     Ok((
@@ -941,76 +1080,58 @@ pub fn start(
         return Err("A local restore output is required.".into());
     }
     let current = read_state(path)?;
-    let existing = match module_ids(runner)? {
-        Ok(ids) => ids,
+    let existing = match discovery_modules(runner, &current)? {
+        Ok(modules) => modules,
         Err(error) => return Ok((json!({"ok": false, "error": error}), 1)),
     };
-    let remembered = py::integer(current.get("moduleId"));
-    // Discovery is reused when any client loaded it, and a module this start
-    // loads stays loaded after the session ends: PipeWire removes it when it
-    // restarts. Foamy never unloads it, because pipewire-pulse gives a freed
-    // module number to the next module and an unload by number could hit
-    // another client's module.
-    let module_id = match remembered {
-        Some(id) if existing.contains(&id) => id,
-        _ if !existing.is_empty() => existing[0],
-        _ => {
-            if !std::fs::metadata(module_path).is_ok_and(|meta| meta.is_file()) {
-                return Ok((
-                    json!({"ok": false, "error": "AirPlay support is not installed (pipewire-zeroconf)"}),
-                    2,
-                ));
-            }
-            let result = runner.run(&["pactl", "load-module", PULSE_MODULE])?;
-            if result.code != 0 {
-                let code = u8::try_from(result.code)
-                    .ok()
-                    .filter(|&code| code != 0)
-                    .unwrap_or(1);
-                return Ok((
-                    json!({"ok": false, "error": last_line(&result, "Could not start AirPlay discovery")}),
-                    code,
-                ));
-            }
-            match result.stdout.trim().parse::<u32>().ok().map(i64::from) {
-                Some(id) => id,
-                None => {
-                    return Ok((
-                        json!({"ok": false, "error": "PipeWire returned an invalid AirPlay module id"}),
-                        1,
-                    ));
-                }
-            }
-        }
-    };
-    let remembered_or = |argument: &str, key: &str| -> String {
-        if !argument.is_empty() {
-            argument.to_string()
-        } else {
-            py::or_value(current.get(key))
-                .map(py::str_of)
-                .unwrap_or_default()
-        }
-    };
-    let mut payload = State::new();
-    payload.insert("moduleId".into(), module_id.into());
-    payload.insert(
-        "restoreId".into(),
-        remembered_or(restore_id, "restoreId").into(),
-    );
-    payload.insert(
-        "restoreName".into(),
-        remembered_or(restore_name, "restoreName").into(),
-    );
-    payload.insert("peers".into(), Value::Array(Vec::new()));
-    for key in ["groupModuleId", "groupName", "selectedNames"] {
-        if let Some(value) = current.get(key) {
-            payload.insert(key.into(), value.clone());
+    let mut payload = current.clone();
+    for (key, value) in [("restoreId", restore_id), ("restoreName", restore_name)] {
+        if !value.is_empty() || !payload.contains_key(key) {
+            payload.insert(key.into(), value.into());
         }
     }
-    // The session is saved before the scan, which can fail or be cut short
-    // by a stopped helper: a later stop then still finds the restore target
-    // and the group. A failed save leaves no session (discovery stays loaded).
+    payload.insert("peers".into(), Value::Array(Vec::new()));
+    if existing.current.is_none() {
+        // Another client's module can be borrowed, never claimed.
+        payload.remove("moduleId");
+        payload.remove("moduleTag");
+    }
+    let module_id = if let Some(id) = existing.current.or(existing.first) {
+        id
+    } else {
+        if !std::fs::metadata(module_path).is_ok_and(|meta| meta.is_file()) {
+            return Ok((
+                json!({"ok": false, "error": "AirPlay support is not installed (pipewire-zeroconf)"}),
+                2,
+            ));
+        }
+        // Save the tag before loading so a stopped helper cannot lose the
+        // only way to identify its module while waiting for pactl's reply.
+        let tag = format!("{:032x}", random_id()?);
+        let argument = format!("foamy.session={tag}");
+        payload.insert("moduleTag".into(), tag.into());
+        write_state(path, &payload)?;
+        // A timeout or pactl diagnostic can echo the load arguments.
+        let hide_tag = |message: String| message.replace(&argument, "[session]");
+        let result = runner
+            .run(&["pactl", "load-module", PULSE_MODULE, &argument])
+            .map_err(hide_tag)?;
+        match (result.code, result.stdout.trim().parse::<u32>()) {
+            (0, Ok(id)) => id,
+            (code, _) => {
+                remove_discovery(&payload, runner)?;
+                write_state(path, &current)?;
+                if code == 0 {
+                    return refuse("PipeWire returned an invalid AirPlay module id");
+                }
+                let error = hide_tag(last_line(&result, "Could not start AirPlay discovery"));
+                let code = u8::try_from(code).unwrap_or(1);
+                return Ok((json!({"ok": false, "error": error}), code));
+            }
+        }
+    };
+    payload.insert("moduleId".into(), module_id.into());
+    // A failed or interrupted scan still leaves a session for stop.
     write_state(path, &payload)?;
     let scan = discover(runner).and_then(|peers| {
         payload.insert("peers".into(), Value::Array(peers));
@@ -1025,16 +1146,13 @@ pub fn start(
     let mut reply = State::new();
     reply.insert("ok".into(), true.into());
     reply.insert("error".into(), "".into());
+    payload.remove("moduleTag");
     reply.extend(payload);
     Ok((Value::Object(reply), 0))
 }
 
-pub fn stop(
-    restore_name: &str,
-    skip_restore: bool,
-    runner: &mut dyn Runner,
-    path: &Path,
-) -> Result<Outcome, String> {
+fn stop(args: &py::Args, runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
+    let restore_name = args.value("--restore-name").unwrap_or("");
     if !restore_name.is_empty() && !local_output_name(restore_name) {
         return Err("A local restore output is required.".into());
     }
@@ -1046,12 +1164,26 @@ pub fn stop(
             .map(py::str_of)
             .unwrap_or_default()
     };
-    if !skip_restore && !target.is_empty() {
+    if !args.flag("--follow-default") && !args.flag("--skip-restore") && !target.is_empty() {
         route(&target, runner)?;
+    } else if !current.is_empty() {
+        // A stop can wait behind a selection. Protect the return route even
+        // when the session borrows discovery and owns no modules.
+        let local = if args.flag("--follow-default") {
+            follow_default(runner)?
+        } else {
+            local_default(runner)?
+        };
+        if local.is_none() {
+            return Ok((
+                json!({"ok": true, "active": true, "error": "", "restoreName": target}),
+                0,
+            ));
+        }
     }
     remove_group(&current, runner)?;
     clean_groups(&current, path, runner)?;
-    // The session ends here; the discovery module stays loaded (see start).
+    remove_discovery(&current, runner)?;
     if let Err(error) = remove_state(path) {
         return Ok((
             json!({"ok": false, "error": format!("Could not clear AirPlay session state: {error}"), "restoreName": target}),
@@ -1063,12 +1195,16 @@ pub fn stop(
 
 pub fn status(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
     let mut current = read_state(path)?;
-    let existing = match module_ids(runner)? {
-        Ok(ids) => ids,
+    let existing = match discovery_modules(runner, &current)? {
+        Ok(modules) => modules,
         Err(error) => return Ok((json!({"ok": false, "active": false, "error": error}), 1)),
     };
-    let active = py::integer(current.get("moduleId")).is_some_and(|id| existing.contains(&id));
-    if !current.is_empty() && !active {
+    if let Some(id) = existing.current {
+        if !current.contains_key("moduleId") {
+            current.insert("moduleId".into(), id.into());
+            write_state(path, &current)?;
+        }
+    } else if !current.is_empty() {
         // Losing discovery does not prove the recorded combine sink disappeared.
         if current.contains_key("groupName") {
             let mut groups = read_groups(path)?;
@@ -1082,8 +1218,9 @@ pub fn status(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
     }
     let mut reply = State::new();
     reply.insert("ok".into(), true.into());
-    reply.insert("active".into(), active.into());
+    reply.insert("active".into(), existing.current.is_some().into());
     reply.insert("error".into(), "".into());
+    current.remove("moduleTag");
     reply.extend(current);
     Ok((Value::Object(reply), 0))
 }
@@ -1146,24 +1283,67 @@ mod tests {
     }
 
     #[test]
-    fn start_loads_one_module_and_remembers_local_output() {
+    fn status_drops_a_session_when_another_scan_reuses_its_number() {
         let dir = Dir::new();
         let module = dir.0.join("libpipewire-module-raop-discover.so");
         std::fs::write(&module, b"").unwrap();
         let state = dir.0.join("state.json");
-        let mut runner = Script::new().ok("").ok("536870916\n").ok("");
+        let mut runner = Script::new().ok("").ok("536870916\n").ok("").ok(
+            "536870916\tmodule-raop-discover\tfoamy.session=0123456789abcdef0123456789abcdef\n",
+        );
         let (reply, code) =
             start("62", "alsa_output.creative", &mut runner, &state, &module).unwrap();
         assert_eq!(code, 0);
         assert_eq!(reply["moduleId"], 536870916);
-        assert_eq!(
-            runner.calls[1],
-            ["pactl", "load-module", "module-raop-discover"]
-        );
+        assert!(!reply.as_object().unwrap().contains_key("moduleTag"));
         assert_eq!(
             read_state(&state).unwrap()["restoreName"],
             "alsa_output.creative"
         );
+        let (reply, code) = status(&mut runner, &state).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(reply["active"], false);
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn load_errors_do_not_expose_the_discovery_tag() {
+        use crate::run::Completed;
+
+        struct EchoLoad {
+            timeout: bool,
+        }
+        impl Runner for EchoLoad {
+            fn run(&mut self, argv: &[&str]) -> Result<Completed, String> {
+                match argv {
+                    ["pactl", "list", "modules", "short"] => Ok(Completed::default()),
+                    ["pactl", "load-module", PULSE_MODULE, argument] if self.timeout => {
+                        Err(format!("timeout: {argument}"))
+                    }
+                    ["pactl", "load-module", PULSE_MODULE, argument] => Ok(Completed {
+                        code: 1,
+                        stderr: format!("rejected: {argument}"),
+                        ..Completed::default()
+                    }),
+                    _ => panic!("unexpected command"),
+                }
+            }
+        }
+
+        let dir = Dir::new();
+        let module = dir.0.join("module.so");
+        std::fs::write(&module, b"").unwrap();
+        let state = dir.0.join("state.json");
+        let mut runner = EchoLoad { timeout: false };
+        let (reply, code) = start("", "", &mut runner, &state, &module).unwrap();
+        assert_eq!(code, 1);
+        assert!(
+            reply["error"] == "rejected: [session]",
+            "pactl leaked the tag"
+        );
+        runner.timeout = true;
+        let error = start("", "", &mut runner, &state, &module).unwrap_err();
+        assert!(error == "timeout: [session]", "timeout leaked the tag");
     }
 
     /// The load can fail, or print something that is not an id: the reply
@@ -1176,7 +1356,7 @@ mod tests {
         std::fs::write(&module, b"").unwrap();
         let state = dir.0.join("state.json");
         for (status, expected) in [(3, 3), (-9, 1)] {
-            let mut runner = Script::new().ok("").fail(status, "Failure: nope\n");
+            let mut runner = Script::new().ok("").fail(status, "Failure: nope\n").ok("");
             let (reply, code) = start("", "", &mut runner, &state, &module).unwrap();
             assert_eq!(
                 (reply["error"].as_str(), code),
@@ -1187,7 +1367,7 @@ mod tests {
                 "pactl status {status}: a failed load left a session"
             );
         }
-        let mut runner = Script::new().ok("").ok("not a number\n");
+        let mut runner = Script::new().ok("").ok("not a number\n").ok("");
         let (reply, code) = start("", "", &mut runner, &state, &module).unwrap();
         assert_eq!(
             (reply["error"].as_str(), code),

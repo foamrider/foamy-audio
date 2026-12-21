@@ -36,17 +36,15 @@ Optional:
   slider; expand Apps for per-app volume.
 - Expand Wireless and tick one or more AirPlay speakers. Tick a speaker again
   to remove it from the group; removing the last one returns to local audio.
-  Each speaker keeps its own level. Foamy ends its scan session when the
-  panel closes with no AirPlay output selected or the plugin is removed. A session a crashed shell
-  left running is ended after the next start, once the default output is
-  known and isn't AirPlay.
-- The first search loads PipeWire's AirPlay discovery module
-  (`module-raop-discover`) if nothing else has. Foamy Audio never unloads it:
-  PipeWire keeps browsing the local network via mDNS until it restarts or
-  you log out. Discovered speakers stay available in other output lists. To remove it sooner, run
-  `systemctl --user restart pipewire pipewire-pulse`, which interrupts all
-  audio. Foamy Audio does not unload it because PipeWire reuses module
-  numbers, so an unload could remove another program's module.
+  Each speaker keeps its own level. Closing the panel keeps a selected
+  AirPlay output playing.
+- Foamy stops its AirPlay discovery when the panel is closed and you use
+  a local output. The speakers then leave other apps' output lists. If
+  another program already started discovery, Foamy reuses it and leaves
+  it running. After a shell crash, Foamy checks the default output at
+  startup before ending an unused session.
+  If speakers from an earlier version still appear in the output switcher,
+  sign out and back in once to clear the old discovery module.
 - The bar volume and mute follow the physical output behind a speaker tuning
   or EasyEffects, the same sink the volume keys use. It is re-resolved when
   the output, the PipeWire graph or EasyEffects' output changes; nothing polls.
@@ -195,8 +193,8 @@ omarchy plugin remove foamy.audio
 ```
 
 Restore the stock audio widget through the bar settings if needed. Device
-volumes and selections stay as last set, and AirPlay discovery stays loaded
-until PipeWire restarts. Removing the plugin does not
+volumes and selections stay as last set. Switch to local audio before
+removal to end Foamy's AirPlay session. Removing the plugin does not
 uninstall PipeWire, Avahi or other packages, and it does not delete UFW
 rules: delete those with the commands under
 [An AirPlay speaker connects but stays silent](#an-airplay-speaker-connects-but-stays-silent).

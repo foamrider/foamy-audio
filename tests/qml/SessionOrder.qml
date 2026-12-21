@@ -114,9 +114,39 @@ ShellRoot {
     service.sink = bindingSink
     member.demanding = false
     until(() => !service.wanted, function () {
-      if (order === "disconnect") {
-        release("stop1")
+      if (order === "local-during-stop" || order === "reopen-during-stop") {
         service.sink = null
+        until(() => service.airplayStopping, function () {
+          if (order === "reopen-during-stop") {
+            member.demanding = true
+            until(() => service.wanted, function () {
+              changeDuringRecheck(() => release("stop1"))
+              finishRecheck()
+            }, "the popup reopens before cleanup settles")
+            return
+          }
+          changeDuringRecheck(() => release("stop1"))
+          until(() => !service.airplayBusy, function () {
+            eq(service.airplayDiscoveryActive, false, "a local output bound during cleanup ends the retained session")
+            service.sink = null
+            finish()
+          }, "cleanup rechecked the latest output")
+        }, "the first cleanup is in flight")
+        return
+      }
+      if (order === "disconnect" || order === "still-playing") {
+        service.sink = null
+        if (order === "still-playing")
+          service.sink = bindingSink
+        release("stop1")
+        if (order === "still-playing") {
+          until(() => !service.airplayBusy, function () {
+            eq(service.airplayDiscoveryActive, true, "cleanup preserves the AirPlay session the helper found playing")
+            service.sink = null
+            until(() => !service.airplayBusy && !service.airplayDiscoveryActive, finish, "a later disconnect ends the session")
+          }, "the helper left the session active")
+          return
+        }
         until(() => !service.airplayDiscoveryActive && !service.airplayBusy, finish, "disconnect after close ends the owned session")
         return
       }
@@ -163,16 +193,96 @@ ShellRoot {
     }, "the recheck and requested operations have settled")
   }
 
+  function finishHeldFollow() {
+    release("stop1")
+    release("follow")
+    until(() => !service.airplayBusy, function () {
+      eq(service.airplayDiscoveryActive, false, "a deferred stop releases discovery")
+      if (order === "empty-during-follow" || order === "failure-before-expiry")
+        eq(service.airplayScanState, "empty", "the empty-scan deadline survives group cleanup")
+      service.sink = null
+      finish()
+    }, "the held follow and its cleanup have finished")
+  }
+
   function closeWhileBinding() {
-    if (order === "select-failure") {
+    if (order === "failure-during-follow" || order === "external-during-follow" || order === "failure-before-expiry" || order === "empty-during-follow") {
+      if (order === "external-during-follow") {
+        bindingSink.name = "raop_sink.kitchen"
+        bindingSink.ready = true
+        service.sink = bindingSink
+        eq(service.selectedAirplayNames.length, 0, "a speaker chosen outside the panel has no saved selection")
+      }
+      changeDuringRecheck(function () {
+        until(() => service.airplaySelecting, function () {
+          if (order === "empty-during-follow") {
+            service.expireAirplayScan()
+            finishHeldFollow()
+          } else if (order === "failure-before-expiry") {
+            release("follow")
+            until(() => !service.airplayBusy && service.airplayScanState === "error", function () {
+              service.expireAirplayScan()
+              finishHeldFollow()
+            }, "the move fails before the scan deadline")
+          } else {
+            member.demanding = false
+            until(() => !service.wanted, finishHeldFollow, "panel closed before the failed move")
+          }
+        }, "local observation is pending")
+      })
+      return
+    }
+    if (order === "local-during-follow") {
+      bindingSink.name = "foamy_airplay_group_123"
+      bindingSink.ready = true
+      service.sink = bindingSink
+      changeDuringRecheck(function () {
+        until(() => service.airplaySelecting, function () {
+          service.sink = {
+            name: "alsa_output.second",
+            ready: true,
+            properties: {}
+          }
+          release("follow")
+          release("stop1")
+          finishRecheck()
+        }, "group cleanup holds the first local observation")
+      })
+      return
+    }
+    if (order === "switch-during-select") {
+      bindingSink.name = "raop_sink.kitchen"
+      bindingSink.ready = true
+      service.sink = bindingSink
+      service.selectAirplaySink({
+        name: "raop_sink.office"
+      })
+      until(() => service.airplaySelecting, function () {
+        changeDuringRecheck(() => release("select"))
+        until(() => !service.airplayBusy && service.airplayScanState === "error", function () {
+          release("stop1")
+          finishRecheck()
+        }, "adding the second speaker failed before close")
+      }, "adding a second speaker")
+      return
+    }
+    if (order === "select-failure" || order === "local-during-select") {
       bindingSink.name = "raop_sink.kitchen"
       service.selectAirplaySink(bindingSink)
       until(() => service.airplaySelecting, function () {
         member.demanding = false
         until(() => !service.wanted, function () {
+          if (order === "local-during-select") {
+            bindingSink.ready = true
+            service.sink = bindingSink
+            changeDuringRecheck(() => release("select"))
+          } else
+            release("select")
           release("stop1")
-          release("select")
-          until(() => !service.airplayBusy && !service.airplayDiscoveryActive, finish, "closing during a failed selection ends the unused session")
+          until(() => !service.airplayBusy && !service.airplayDiscoveryActive, function () {
+            service.sink = null
+            finish()
+          }, "closing during selection ends the unused session once the output is local")
         }, "the popup closed during selection")
       }, "speaker selection started")
       return
