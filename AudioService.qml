@@ -243,6 +243,9 @@ Singleton {
       airplayOperation = "followWithOutputChange"
     else if (airplayOperation === "stop")
       airplayOperation = "stopWithOutputChange"
+    // A failed speaker selection must leave a concurrent local switch for cleanup.
+    if (airplaySelectProc.running && airplaySession === "active" && readySink && !Model.isAirplaySink(readySink))
+      airplayMovePending = true
     routeReadySink()
   }
   function routeReadySink() {

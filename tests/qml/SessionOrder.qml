@@ -250,6 +250,22 @@ ShellRoot {
       })
       return
     }
+    if (order === "switch-during-select") {
+      bindingSink.name = "raop_sink.kitchen"
+      bindingSink.ready = true
+      service.sink = bindingSink
+      service.selectAirplaySink({
+        name: "raop_sink.office"
+      })
+      until(() => service.airplaySelecting, function () {
+        changeDuringRecheck(() => release("select"))
+        until(() => !service.airplayBusy && service.airplayScanState === "error", function () {
+          release("stop1")
+          finishRecheck()
+        }, "adding the second speaker failed before close")
+      }, "adding a second speaker")
+      return
+    }
     if (order === "select-failure" || order === "local-during-select") {
       bindingSink.name = "raop_sink.kitchen"
       service.selectAirplaySink(bindingSink)
