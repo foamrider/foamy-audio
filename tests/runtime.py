@@ -732,7 +732,7 @@ def run_session_order(order=""):
         if order in ("select-failure", "local-during-select"):
             expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen"]
         if order in ("local-first", "local-second", "reopen-during-stop"):
-            expected.append("airplay|select|--local-name|alsa_output.usb")
+            expected.append("airplay|select|--follow-default")
         follow = order in ("local-during-stop", "local-during-select")
         expected.append("airplay|stop|--follow-default" if follow else STOP)
     log = r.out / "helper.log"

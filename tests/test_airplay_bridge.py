@@ -863,7 +863,7 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, streams, "", "alsa_output.local", LOCAL_SINKS)
         result = self.run_bridge("stop", "--follow-default")
         self.assertEqual(result.returncode, 0, result.stdout)
-        move = ["pactl", "move-sink-input", "5", "62"]
+        move = ["pactl", "move-sink-input", "5", "@DEFAULT_SINK@"]
         self.assertEqual(self.fakes.argvs()[1:], [GET_DEFAULT, SINKS, STREAMS, move, GET_DEFAULT, SINKS])
         self.assertFalse(self.state.exists())
         self.assertNothingLeft()
@@ -871,17 +871,43 @@ class AirPlayBridgeTest(unittest.TestCase):
     def test_return_to_airplay_during_a_stream_move_keeps_discovery(self):
         state = discovery_state(27, "alsa_output.local", moduleTag="a" * 32, selectedNames=["raop_sink.a"])
         self.write_state(state)
-        streams = json.dumps([{"index": 5, "properties": {"application.name": "Music"}}])
+        streams = json.dumps([{"index": i, "properties": {"application.name": "Music"}} for i in (5, 6)])
         self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, streams, {"hold": "move"})
         stop = self.spawn_bridge("stop", "--follow-default")
-        wait_until(lambda: ["pactl", "move-sink-input", "5", "62"] in self.fakes.argvs(), "stream move starts")
-        self.fakes.queue("pactl", "raop_sink.a")
+        wait_until(lambda: any(call[1] == "move-sink-input" for call in self.fakes.argvs()), "stream move starts")
+        self.fakes.queue("pactl", "", "raop_sink.a")
         self.fakes.release("move")
         stopped = stop.communicate(timeout=60)
         self.assertEqual(stop.returncode, 0, stopped)
         self.assertTrue(json.loads(stopped[0]).get("active"), "cleanup lost the speaker selected during a move")
+        targets = {call[2]: call[3] for call in self.fakes.argvs() if call[1] == "move-sink-input"}
+        self.assertEqual(targets, {"5": "@DEFAULT_SINK@", "6": "@DEFAULT_SINK@"}, "an app stayed pinned locally")
         self.assertEqual(self.saved(), state)
         self.assertNotIn(MODULES, self.fakes.argvs())
+        self.assertNothingLeft()
+
+    def test_reopened_panel_follows_the_default_without_reselecting_a_stale_local_output(self):
+        state = discovery_state(27, "alsa_output.old", selectedNames=["raop_sink.a"])
+        self.write_state(state)
+        self.fakes.queue("pactl", {"hold": "observe", "stdout": "raop_sink.a"})
+        follow = self.spawn_bridge("select", "--follow-default")
+        wait_until(lambda: follow.poll() is not None or GET_DEFAULT in self.fakes.argvs(), "read the live output")
+        self.fakes.release("observe")
+        observed = follow.communicate(timeout=60)
+        self.assertEqual(follow.returncode, 0, observed)
+        self.assertEqual(json.loads(observed[0])["selectedNames"], ["raop_sink.a"])
+        self.assertEqual(self.saved(), state)
+        self.assertEqual(self.fakes.argvs(), [GET_DEFAULT])
+
+        local = "alsa_output.local"
+        self.fakes.queue("pactl", local, LOCAL_SINKS, "[]", local, LOCAL_SINKS)
+        result = self.run_bridge("select", "--follow-default")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(reply(result)["selectedNames"], [])
+        self.assertEqual(self.saved()["restoreName"], local)
+        self.assertNotIn("set-default-sink", [call[1] for call in self.fakes.argvs()])
+        self.fakes.queue("pactl", LOCAL_SINKS, "raop_sink.a", "", ECHO_DEFAULT, "[]")
+        self.assertEqual(reply(self.run_bridge("select"))["target"], local)
         self.assertNothingLeft()
 
     def test_stop_leaves_a_manually_configured_group_with_the_plugin_prefix(self):

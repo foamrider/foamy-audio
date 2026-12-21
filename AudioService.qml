@@ -254,9 +254,12 @@ Singleton {
     }
     if (Model.isAirplaySink(readySink))
       return
-    if (wanted)
-      selectLocalSink(readySink)
-    else
+    if (wanted) {
+      // Observing another client's switch must never set the default.
+      airplayError = ""
+      airplaySelectProc.command = airplayCommand(["select", "--follow-default"])
+      airplaySelectProc.running = true
+    } else
       stopAirplayDiscovery("--follow-default")
   }
   onNodesChanged: volumeSinkResolveTimer.restart()

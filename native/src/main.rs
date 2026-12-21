@@ -8,6 +8,7 @@
 //! foamy-audio-helper airplay stop --follow-default
 //! foamy-audio-helper airplay status
 //! foamy-audio-helper airplay select [NAME…] [--local-name NAME]
+//! foamy-audio-helper airplay select --follow-default
 //! foamy-audio-helper firewall-help [--peer ADDRESS]… | --forget --revision REVISION
 //! foamy-audio-helper microphone-peak TARGET CHANNELS [--passive]
 //! ```
@@ -90,6 +91,12 @@
 //!   "error":"",…state}`; a remembered session that is not active is
 //!   removed (state file deleted). Listing failed: `{"ok":false,
 //!   "active":false,"error":…}` exit 1.
+//! - `select --follow-default` follows an external switch while the panel
+//!   is open. Like `stop --follow-default`, it moves app streams to
+//!   `@DEFAULT_SINK@` and checks the default again after the moves. It
+//!   remembers a confirmed local output and releases the old group, keeping
+//!   discovery. If AirPlay is selected or the output is unknown, it returns
+//!   the saved selection without changing the session or the system default.
 //! - `select NAME…` routes to one `raop_sink.*` speaker, or to a new
 //!   `pactl load-module module-combine-sink sink_name=foamy_airplay_group_<random decimal>
 //!   sinks=<a,b,…> latency_compensate=true

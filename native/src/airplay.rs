@@ -108,13 +108,19 @@ fn parse(args: Vec<OsString>) -> Result<(String, py::Args), Outcome> {
             }
         }),
         "status" => py::parse(rest, &[], &[]),
-        "select" => py::parse(rest, &["--local-name"], &[]),
+        "select" => py::parse(rest, &["--local-name"], &["--follow-default"]),
         _ => Err(py::Usage("argument command: invalid choice".into())),
     };
     match parsed {
         Ok(args) if !args.help && command != "select" && !args.positional.is_empty() => Err(usage(
             &format!("unrecognized arguments: {}", args.positional.join(" ")),
         )),
+        Ok(args)
+            if args.flag("--follow-default")
+                && (args.value("--local-name").is_some() || !args.positional.is_empty()) =>
+        {
+            Err(usage("--follow-default takes no output names"))
+        }
         Ok(args) => Ok((command, args)),
         Err(py::Usage(message)) => Err(usage(&message)),
     }
@@ -137,6 +143,7 @@ fn dispatch(command: &str, args: &py::Args) -> Outcome {
             Path::new(MODULE_PATH),
         ),
         "stop" => stop(args, &mut runner, &path),
+        "select" if args.flag("--follow-default") => follow_selection(&mut runner, &path),
         "select" => select(
             &args.positional,
             args.value("--local-name").unwrap_or(""),
@@ -761,9 +768,16 @@ fn sink_name(sink: &Value) -> Result<&str, String> {
         .ok_or_else(|| "invalid sink list: a sink has no name".to_string())
 }
 
+fn sink_index(sink: &Value) -> Result<u32, String> {
+    sink.get("index")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "invalid sink list: invalid sink index".into())
+}
+
 // Match Model.isAirplaySink even when a PipeWire rule renamed the speaker.
 // A default missing from the listing may still be binding.
-fn local_default(runner: &mut dyn Runner) -> Result<Option<u32>, String> {
+fn local_default(runner: &mut dyn Runner) -> Result<Option<(String, u32)>, String> {
     let output = checked(runner, &["pactl", "get-default-sink"])?;
     let name = output.to_ascii_lowercase();
     if name.is_empty()
@@ -791,14 +805,19 @@ fn local_default(runner: &mut dyn Runner) -> Result<Option<u32>, String> {
         {
             return Ok(None);
         }
-        let index = sink
-            .get("index")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or("invalid sink list: invalid default sink index")?;
-        return Ok(Some(index));
+        return Ok(Some((output, sink_index(&sink)?)));
     }
     Ok(None)
+}
+
+fn follow_default(runner: &mut dyn Runner) -> Result<Option<(String, u32)>, String> {
+    if local_default(runner)?.is_none() {
+        return Ok(None);
+    }
+    // PipeWire resolves this per stream and clears the fixed target. A
+    // switch during the move must not pin apps to the previous default.
+    move_streams("@DEFAULT_SINK@", runner)?;
+    local_default(runner)
 }
 
 /// Whether `name` can go into `sinks=` unchanged. pactl joins the module
@@ -857,6 +876,23 @@ fn failed_after_routing(
     ))
 }
 
+fn follow_selection(runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
+    let mut state = read_state(path)?;
+    if state.is_empty() {
+        return refuse("AirPlay discovery failed");
+    }
+    let Some((name, index)) = follow_default(runner)? else {
+        let names = state.get("selectedNames").and_then(Value::as_array);
+        return Ok((
+            json!({"ok": true, "error": "", "selectedNames": names.cloned().unwrap_or_default()}),
+            0,
+        ));
+    };
+    state.insert("restoreName".into(), name.as_str().into());
+    state.insert("restoreId".into(), index.to_string().into());
+    save_selection(state, &[], &name, State::new(), None, runner, path)
+}
+
 pub fn select(
     names: &[String],
     local_name: &str,
@@ -879,10 +915,16 @@ pub fn select(
     for sink in &sinks {
         sink_names.push(sink_name(sink)?);
     }
-    if !local_name.is_empty()
-        && (!local_output_name(local_name) || !sink_names.contains(&local_name))
-    {
-        return refuse("The local output is no longer available.");
+    if !local_name.is_empty() {
+        let Some(position) = sink_names.iter().position(|name| *name == local_name) else {
+            return refuse("The local output is no longer available.");
+        };
+        if !local_output_name(local_name) {
+            return refuse("The local output is no longer available.");
+        }
+        let index = sink_index(&sinks[position])?;
+        state.insert("restoreName".into(), local_name.into());
+        state.insert("restoreId".into(), index.to_string().into());
     }
     if names.iter().any(|name| {
         !sink_names
@@ -946,6 +988,18 @@ pub fn select(
     if let Err(error) = route(&target, runner) {
         return Err(roll_back(error, Some(&previous), &group, runner));
     }
+    save_selection(state, &names, &target, group, Some(&previous), runner, path)
+}
+
+fn save_selection(
+    mut state: State,
+    names: &[String],
+    target: &str,
+    group: State,
+    previous: Option<&str>,
+    runner: &mut dyn Runner,
+    path: &Path,
+) -> Result<Outcome, String> {
     let recorded = state.clone();
     // Without a new group there is nothing to roll back, so the previous
     // group goes first: the file records it until it is unloaded, also when
@@ -958,38 +1012,26 @@ pub fn select(
         return failed_after_routing(
             "Output changed, but an earlier AirPlay group could not be removed.",
             error,
-            &names,
-            &target,
+            names,
+            target,
         );
     }
-    let saved = (|| {
-        state.remove("groupModuleId");
-        state.remove("groupName");
-        state.extend(group.clone());
-        state.insert("selectedNames".into(), json!(names));
-        if !local_name.is_empty() {
-            state.insert("restoreName".into(), local_name.into());
-            let index = sinks
-                .iter()
-                .find(|sink| sink.get("name").and_then(Value::as_str) == Some(local_name))
-                .and_then(|sink| sink.get("index"))
-                .ok_or("invalid sink list: the local output has no index")?;
-            state.insert("restoreId".into(), py::str_of(index).into());
-        }
-        write_state(path, &state)
-    })();
-    if let Err(error) = saved {
+    state.remove("groupModuleId");
+    state.remove("groupName");
+    state.extend(group.clone());
+    state.insert("selectedNames".into(), json!(names));
+    if let Err(error) = write_state(path, &state) {
         if group.is_empty() {
             return failed_after_routing(
                 "Output changed, but the AirPlay session could not be saved.",
                 error,
-                &names,
-                &target,
+                names,
+                target,
             );
         }
         // Nothing records the new group, so the select is undone: apps go
         // back to the previous output and the new group goes.
-        let error = roll_back(error, Some(&previous), &group, runner);
+        let error = roll_back(error, previous, &group, runner);
         // The save fails after the file was replaced when only syncing its
         // directory fails. The file then no longer records the previous
         // group, which is still loaded: record the previous state again.
@@ -1003,7 +1045,7 @@ pub fn select(
     if !group.is_empty()
         && let Err(error) = remove_group(&recorded, runner)
     {
-        let error = roll_back(error, Some(&previous), &group, runner);
+        let error = roll_back(error, previous, &group, runner);
         // Apps went back to the previous output, and the previous group may
         // still be loaded: the state records it again.
         return Err(match write_state(path, &recorded) {
@@ -1017,8 +1059,8 @@ pub fn select(
         return failed_after_routing(
             "Output changed, but an earlier AirPlay group could not be removed.",
             error,
-            &names,
-            &target,
+            names,
+            target,
         );
     }
     Ok((
@@ -1122,27 +1164,21 @@ fn stop(args: &py::Args, runner: &mut dyn Runner, path: &Path) -> Result<Outcome
             .map(py::str_of)
             .unwrap_or_default()
     };
-    let follow_default = args.flag("--follow-default");
-    if !follow_default && !args.flag("--skip-restore") && !target.is_empty() {
+    if !args.flag("--follow-default") && !args.flag("--skip-restore") && !target.is_empty() {
         route(&target, runner)?;
     } else if !current.is_empty() {
         // A stop can wait behind a selection. Protect the return route even
         // when the session borrows discovery and owns no modules.
-        let retain = || {
-            Ok((
+        let local = if args.flag("--follow-default") {
+            follow_default(runner)?
+        } else {
+            local_default(runner)?
+        };
+        if local.is_none() {
+            return Ok((
                 json!({"ok": true, "active": true, "error": "", "restoreName": target}),
                 0,
-            ))
-        };
-        let Some(index) = local_default(runner)? else {
-            return retain();
-        };
-        if follow_default {
-            move_streams(&index.to_string(), runner)?;
-            // Moving several apps can outlast another switch in the shell.
-            if local_default(runner)? != Some(index) {
-                return retain();
-            }
+            ));
         }
     }
     remove_group(&current, runner)?;
