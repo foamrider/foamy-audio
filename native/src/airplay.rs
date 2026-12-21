@@ -1128,14 +1128,21 @@ fn stop(args: &py::Args, runner: &mut dyn Runner, path: &Path) -> Result<Outcome
     } else if !current.is_empty() {
         // A stop can wait behind a selection. Protect the return route even
         // when the session borrows discovery and owns no modules.
-        let Some(index) = local_default(runner)? else {
-            return Ok((
+        let retain = || {
+            Ok((
                 json!({"ok": true, "active": true, "error": "", "restoreName": target}),
                 0,
-            ));
+            ))
+        };
+        let Some(index) = local_default(runner)? else {
+            return retain();
         };
         if follow_default {
             move_streams(&index.to_string(), runner)?;
+            // Moving several apps can outlast another switch in the shell.
+            if local_default(runner)? != Some(index) {
+                return retain();
+            }
         }
     }
     remove_group(&current, runner)?;

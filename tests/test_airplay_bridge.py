@@ -860,11 +860,28 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertTrue(reply(active).get("active"), "automatic routing displaced the new AirPlay selection")
         self.assertEqual(self.fakes.argvs(), [GET_DEFAULT])
         streams = json.dumps([{"index": 5, "properties": {"application.name": "Music"}}])
-        self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, streams, "")
+        self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, streams, "", "alsa_output.local", LOCAL_SINKS)
         result = self.run_bridge("stop", "--follow-default")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(self.fakes.argvs()[1:], [GET_DEFAULT, SINKS, STREAMS, ["pactl", "move-sink-input", "5", "62"]])
+        move = ["pactl", "move-sink-input", "5", "62"]
+        self.assertEqual(self.fakes.argvs()[1:], [GET_DEFAULT, SINKS, STREAMS, move, GET_DEFAULT, SINKS])
         self.assertFalse(self.state.exists())
+        self.assertNothingLeft()
+
+    def test_return_to_airplay_during_a_stream_move_keeps_discovery(self):
+        state = discovery_state(27, "alsa_output.local", moduleTag="a" * 32, selectedNames=["raop_sink.a"])
+        self.write_state(state)
+        streams = json.dumps([{"index": 5, "properties": {"application.name": "Music"}}])
+        self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, streams, {"hold": "move"})
+        stop = self.spawn_bridge("stop", "--follow-default")
+        wait_until(lambda: ["pactl", "move-sink-input", "5", "62"] in self.fakes.argvs(), "stream move starts")
+        self.fakes.queue("pactl", "raop_sink.a")
+        self.fakes.release("move")
+        stopped = stop.communicate(timeout=60)
+        self.assertEqual(stop.returncode, 0, stopped)
+        self.assertTrue(json.loads(stopped[0]).get("active"), "cleanup lost the speaker selected during a move")
+        self.assertEqual(self.saved(), state)
+        self.assertNotIn(MODULES, self.fakes.argvs())
         self.assertNothingLeft()
 
     def test_stop_leaves_a_manually_configured_group_with_the_plugin_prefix(self):

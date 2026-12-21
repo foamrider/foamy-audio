@@ -114,13 +114,18 @@ ShellRoot {
     service.sink = bindingSink
     member.demanding = false
     until(() => !service.wanted, function () {
-      if (order === "local-during-stop") {
+      if (order === "local-during-stop" || order === "reopen-during-stop") {
         service.sink = null
         until(() => service.airplayStopping, function () {
-          laterSink.name = "alsa_output.usb"
-          laterSink.ready = true
-          service.sink = laterSink
-          release("stop1")
+          if (order === "reopen-during-stop") {
+            member.demanding = true
+            until(() => service.wanted, function () {
+              changeDuringRecheck(() => release("stop1"))
+              finishRecheck()
+            }, "the popup reopens before cleanup settles")
+            return
+          }
+          changeDuringRecheck(() => release("stop1"))
           until(() => !service.airplayBusy, function () {
             eq(service.airplayDiscoveryActive, false, "a local output bound during cleanup ends the retained session")
             service.sink = null
@@ -189,15 +194,23 @@ ShellRoot {
   }
 
   function closeWhileBinding() {
-    if (order === "select-failure") {
+    if (order === "select-failure" || order === "local-during-select") {
       bindingSink.name = "raop_sink.kitchen"
       service.selectAirplaySink(bindingSink)
       until(() => service.airplaySelecting, function () {
         member.demanding = false
         until(() => !service.wanted, function () {
+          if (order === "local-during-select") {
+            bindingSink.ready = true
+            service.sink = bindingSink
+            changeDuringRecheck(() => release("select"))
+          } else
+            release("select")
           release("stop1")
-          release("select")
-          until(() => !service.airplayBusy && !service.airplayDiscoveryActive, finish, "closing during a failed selection ends the unused session")
+          until(() => !service.airplayBusy && !service.airplayDiscoveryActive, function () {
+            service.sink = null
+            finish()
+          }, "closing during selection ends the unused session once the output is local")
         }, "the popup closed during selection")
       }, "speaker selection started")
       return

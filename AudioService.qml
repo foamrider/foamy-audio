@@ -711,9 +711,9 @@ Singleton {
     if (payload.active === true) {
       airplaySession = "active"
       airplayScanState = "results"
-      if (outputChanged && !wanted && readySink)
+      if (outputChanged)
         routeReadySink()
-      else if (wanted || outputChanged)
+      if (wanted || outputChanged)
         advanceAirplaySession()
       return
     }
@@ -829,6 +829,17 @@ Singleton {
     onSettled: (code, output) => root.settleAirplayOperation(code, output, generation)
   }
 
+  // A selection reply describes its own route. The default may already
+  // have changed again while the helper was moving the app streams.
+  function reconcileClosedSelection() {
+    if (wanted)
+      return
+    if (readySink && selectedAirplayNames.length)
+      routeReadySink()
+    else
+      advanceAirplaySession()
+  }
+
   Process {
     id: airplaySelectProc
     stdout: StdioCollector {
@@ -839,6 +850,8 @@ Singleton {
       root.airplayExited(code)
       if (root.airplayHelperUnavailable)
         return
+      if (!root.wanted)
+        Qt.callLater(root.reconcileClosedSelection)
       var payload = root.parseAirplayPayload(airplaySelectOutput.text)
       if (code !== 0 || payload.ok !== true) {
         root.airplayError = String(payload.error || "Could not change output.")
@@ -850,15 +863,10 @@ Singleton {
         // The shown text is a fixed catalog text; its cause goes to the log.
         if (typeof payload.details === "string" && payload.details !== "")
           console.warn("Foamy Audio AirPlay:", payload.details)
-        // Closing during selection deferred cleanup until the process settled.
-        if (!root.wanted && !(payload.selectedNames && payload.selectedNames.length))
-          Qt.callLater(root.advanceAirplaySession)
         return
       }
       root.selectedAirplayNames = payload.selectedNames || []
       root.airplayScanState = "results"
-      if (!root.selectedAirplayNames.length && !root.wanted)
-        root.stopAirplayDiscovery()
     }
   }
 
