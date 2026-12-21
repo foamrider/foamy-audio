@@ -5,6 +5,7 @@
 //! ```text
 //! foamy-audio-helper airplay start [--restore-id ID] [--restore-name NAME]
 //! foamy-audio-helper airplay stop [--restore-id ID] [--restore-name NAME] [--skip-restore]
+//! foamy-audio-helper airplay stop --follow-default
 //! foamy-audio-helper airplay status
 //! foamy-audio-helper airplay select [NAME…] [--local-name NAME]
 //! foamy-audio-helper firewall-help [--peer ADDRESS]… | --forget --revision REVISION
@@ -75,9 +76,10 @@
 //!   `vendor` `"Sonos"` for a `sonos-` host; `model` the TXT `am`. One peer
 //!   per lowercased service name, the IPv4 record preferred, first-seen order:
 //!   `{name, hostname, address, port, vendor, model}`.
-//! - `stop`: unless `--skip-restore`, route to `--restore-name` or the
-//!   remembered `restoreName` (see routing). Without a restore, recheck
-//!   the default under the session lock before removing our live modules.
+//! - `stop`: route to `--restore-name` or the remembered `restoreName`
+//!   (see routing). With `--skip-restore` leave routing alone. With
+//!   `--follow-default` move apps to the current local output without
+//!   setting the default. Both modes recheck the output under the lock.
 //!   If the default is AirPlay or unknown, keep the session and include
 //!   `"active":true` in the success reply. Otherwise remove our group, then
 //!   the pending groups (both below). Unload only a freshly listed discovery

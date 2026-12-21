@@ -228,6 +228,8 @@ Singleton {
 
   onSinkChanged: {
     resolveVolumeSink()
+    if (!sink && airplayOperation === "stop")
+      airplayOperation = "stopWithOutputChange"
     if (!sink)
       stopUnwantedDiscovery(null)
   }
@@ -237,6 +239,8 @@ Singleton {
     // A recheck may finish after the new default has already bound.
     if (airplayOperation === "observe" && airplaySession === "active")
       airplayOperation = "observeWithOutputChange"
+    else if (airplayOperation === "stop")
+      airplayOperation = "stopWithOutputChange"
     routeReadySink()
   }
   function routeReadySink() {
@@ -253,7 +257,7 @@ Singleton {
     if (wanted)
       selectLocalSink(readySink)
     else
-      stopAirplayDiscovery(readySink)
+      stopAirplayDiscovery("--follow-default")
   }
   onNodesChanged: volumeSinkResolveTimer.restart()
 
@@ -451,6 +455,7 @@ Singleton {
   //   "reconcile"  status after a start that ended without saying whether
   //                it left a session
   //   "stop"       end the session and release Foamy's discovery module
+  //   "stopWithOutputChange"  recheck a retained session against the new output
   property string airplaySession: "idle"
   property string airplayOperation: ""
   readonly property bool airplayDiscoveryActive: airplaySession !== "idle"
@@ -466,9 +471,9 @@ Singleton {
   property var airplayPeers: []
   property var selectedAirplayNames: []
   readonly property bool airplayBusy: airplayOperation !== "" || airplaySelectProc.running
-  readonly property bool airplaySelecting: airplaySelectProc.running || airplayOperation === "stop"
-  readonly property bool airplayScanning: airplayOperation === "start" || airplayScanState === "scanning" || (wanted && airplayScanRequested && airplayOperation !== "stop")
-  readonly property bool airplayStopping: airplayOperation === "stop" || airplayScanState === "stopping"
+  readonly property bool airplayStopping: airplayOperation === "stop" || airplayOperation === "stopWithOutputChange" || airplayScanState === "stopping"
+  readonly property bool airplaySelecting: airplaySelectProc.running || airplayStopping
+  readonly property bool airplayScanning: airplayOperation === "start" || airplayScanState === "scanning" || (wanted && airplayScanRequested && !airplayStopping)
 
   onDemandedChanged: {
     if (demanded) {
@@ -522,7 +527,7 @@ Singleton {
   // end its unused session and keep any selected AirPlay output playing.
   function teardown() {
     airplayScanRequested = false
-    if (airplaySession !== "active" || airplayOperation === "stop" || (sink && !readySink) || airplayActive)
+    if (airplaySession !== "active" || airplayStopping || (sink && !readySink) || airplayActive)
       return
     // Detached: the shell may be quitting. A status reply on its way now
     // describes the session before this stop.
@@ -577,7 +582,7 @@ Singleton {
       return false
     if (Model.isAirplaySink(output))
       return false
-    stopAirplayDiscovery(null, true)
+    stopAirplayDiscovery()
     return true
   }
 
@@ -616,8 +621,8 @@ Singleton {
       return
     if (operation === "start")
       applyAirplayStart(code, raw)
-    else if (operation === "stop")
-      applyAirplayStop(code, raw)
+    else if (operation === "stop" || operation === "stopWithOutputChange")
+      applyAirplayStop(code, raw, operation === "stopWithOutputChange")
     else if (generation !== airplaySessionGeneration)
       advanceAirplaySession()
     else if (operation === "reconcile")
@@ -682,21 +687,16 @@ Singleton {
     advanceAirplaySession()
   }
 
-  function stopAirplayDiscovery(restoreNode, skipRestore, resultState) {
+  function stopAirplayDiscovery(mode = "--skip-restore", resultState = "idle") {
     if (airplayOperation !== "" || airplayHelperUnavailable)
       return
     airplayScanTimeout.stop()
-    airplayStopResultState = resultState || "idle"
+    airplayStopResultState = resultState
     airplayScanState = "stopping"
-    var command = ["stop"]
-    if (restoreNode && restoreNode.id !== undefined && restoreNode.name)
-      command.push("--restore-id", String(restoreNode.id), "--restore-name", String(restoreNode.name))
-    if (skipRestore === true)
-      command.push("--skip-restore")
-    beginAirplayOperation("stop", command)
+    beginAirplayOperation("stop", ["stop", mode])
   }
 
-  function applyAirplayStop(code, raw) {
+  function applyAirplayStop(code, raw, outputChanged) {
     var payload = raw ? parseAirplayPayload(raw) : ({})
     if (code !== 0 || payload.ok !== true) {
       // The session may remain; the next release tries again, nothing earlier.
@@ -706,12 +706,14 @@ Singleton {
       return
     }
     airplayError = ""
-    // The helper saw a selected output after we requested cleanup. Wait
-    // for the next output change instead of issuing the same stop again.
+    // Replay a change that arrived during cleanup once. Without a change,
+    // wait for a new output event to avoid repeatedly stopping playback.
     if (payload.active === true) {
       airplaySession = "active"
       airplayScanState = "results"
-      if (wanted)
+      if (outputChanged && !wanted && readySink)
+        routeReadySink()
+      else if (wanted || outputChanged)
         advanceAirplaySession()
       return
     }
@@ -856,7 +858,7 @@ Singleton {
       root.selectedAirplayNames = payload.selectedNames || []
       root.airplayScanState = "results"
       if (!root.selectedAirplayNames.length && !root.wanted)
-        root.stopAirplayDiscovery(null, true)
+        root.stopAirplayDiscovery()
     }
   }
 
@@ -865,7 +867,7 @@ Singleton {
     interval: 8000
     onTriggered: {
       if (root.airplayScanState === "scanning" && root.rawWirelessAudioSinks.length === 0)
-        root.stopAirplayDiscovery(null, true, "empty")
+        root.stopAirplayDiscovery("--skip-restore", "empty")
     }
   }
 

@@ -114,6 +114,21 @@ ShellRoot {
     service.sink = bindingSink
     member.demanding = false
     until(() => !service.wanted, function () {
+      if (order === "local-during-stop") {
+        service.sink = null
+        until(() => service.airplayStopping, function () {
+          laterSink.name = "alsa_output.usb"
+          laterSink.ready = true
+          service.sink = laterSink
+          release("stop1")
+          until(() => !service.airplayBusy, function () {
+            eq(service.airplayDiscoveryActive, false, "a local output bound during cleanup ends the retained session")
+            service.sink = null
+            finish()
+          }, "cleanup rechecked the latest output")
+        }, "the first cleanup is in flight")
+        return
+      }
       if (order === "disconnect" || order === "still-playing") {
         service.sink = null
         if (order === "still-playing")

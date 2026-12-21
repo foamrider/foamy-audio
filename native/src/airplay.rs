@@ -88,14 +88,21 @@ fn parse(args: Vec<OsString>) -> Result<(String, py::Args), Outcome> {
             help.help = true;
             Ok(help)
         }
-        "start" | "stop" => py::parse(
+        "start" => py::parse(rest, &["--restore-id", "--restore-name"], &[]),
+        "stop" => py::parse(
             rest,
             &["--restore-id", "--restore-name"],
-            &["--skip-restore"],
+            &["--skip-restore", "--follow-default"],
         )
         .and_then(|args| {
-            if command == "start" && args.flag("--skip-restore") {
-                Err(py::Usage("unrecognized arguments: --skip-restore".into()))
+            if args.flag("--follow-default")
+                && (args.flag("--skip-restore")
+                    || args.value("--restore-name").is_some()
+                    || args.value("--restore-id").is_some())
+            {
+                Err(py::Usage(
+                    "--follow-default takes no restore options".into(),
+                ))
             } else {
                 Ok(args)
             }
@@ -129,12 +136,7 @@ fn dispatch(command: &str, args: &py::Args) -> Outcome {
             &path,
             Path::new(MODULE_PATH),
         ),
-        "stop" => stop(
-            args.value("--restore-name").unwrap_or(""),
-            args.flag("--skip-restore"),
-            &mut runner,
-            &path,
-        ),
+        "stop" => stop(args, &mut runner, &path),
         "select" => select(
             &args.positional,
             args.value("--local-name").unwrap_or(""),
@@ -586,6 +588,10 @@ fn route(name: &str, runner: &mut dyn Runner) -> Result<(), String> {
     if !applied {
         return Err("The selected output did not become the default".into());
     }
+    move_streams(name, runner)
+}
+
+fn move_streams(name: &str, runner: &mut dyn Runner) -> Result<(), String> {
     let streams = parse_json(
         &checked(runner, &["pactl", "-f", "json", "list", "sink-inputs"])?,
         "invalid sink-input list",
@@ -739,10 +745,60 @@ fn clean_groups(state: &State, path: &Path, runner: &mut dyn Runner) -> Result<(
     remove_state(&path.with_added_extension("groups")).map_err(|error| error.to_string())
 }
 
+fn list_sinks(runner: &mut dyn Runner) -> Result<Vec<Value>, String> {
+    match parse_json(
+        &checked(runner, &["pactl", "-f", "json", "list", "sinks"])?,
+        "invalid sink list",
+    )? {
+        Value::Array(sinks) => Ok(sinks),
+        _ => Err("invalid sink list: not a list".into()),
+    }
+}
+
 fn sink_name(sink: &Value) -> Result<&str, String> {
     sink.get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| "invalid sink list: a sink has no name".to_string())
+}
+
+// Match Model.isAirplaySink even when a PipeWire rule renamed the speaker.
+// A default missing from the listing may still be binding.
+fn local_default(runner: &mut dyn Runner) -> Result<Option<u32>, String> {
+    let output = checked(runner, &["pactl", "get-default-sink"])?;
+    let name = output.to_ascii_lowercase();
+    if name.is_empty()
+        || name.starts_with(GROUP_PREFIX)
+        || name.contains("raop_sink")
+        || name.contains("raop-sink")
+    {
+        return Ok(None);
+    }
+    for sink in list_sinks(runner)? {
+        if sink_name(&sink)? != output {
+            continue;
+        }
+        let Some(props) = sink.get("properties").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        if ["device.api", "node.driver"].iter().any(|key| {
+            props
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("raop"))
+        }) || ["raop.ip", "raop.name"]
+            .iter()
+            .any(|key| props.get(*key).is_some_and(py::truthy))
+        {
+            return Ok(None);
+        }
+        let index = sink
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("invalid sink list: invalid default sink index")?;
+        return Ok(Some(index));
+    }
+    Ok(None)
 }
 
 /// Whether `name` can go into `sinks=` unchanged. pactl joins the module
@@ -818,13 +874,9 @@ pub fn select(
     if !local_name.is_empty() && !names.is_empty() {
         return refuse("Choose a local output or AirPlay speakers, not both.");
     }
-    let sinks = parse_json(
-        &checked(runner, &["pactl", "-f", "json", "list", "sinks"])?,
-        "invalid sink list",
-    )?;
-    let sinks = sinks.as_array().ok_or("invalid sink list: not a list")?;
+    let sinks = list_sinks(runner)?;
     let mut sink_names = Vec::with_capacity(sinks.len());
-    for sink in sinks {
+    for sink in &sinks {
         sink_names.push(sink_name(sink)?);
     }
     if !local_name.is_empty()
@@ -1057,12 +1109,8 @@ pub fn start(
     Ok((Value::Object(reply), 0))
 }
 
-pub fn stop(
-    restore_name: &str,
-    skip_restore: bool,
-    runner: &mut dyn Runner,
-    path: &Path,
-) -> Result<Outcome, String> {
+fn stop(args: &py::Args, runner: &mut dyn Runner, path: &Path) -> Result<Outcome, String> {
+    let restore_name = args.value("--restore-name").unwrap_or("");
     if !restore_name.is_empty() && !local_output_name(restore_name) {
         return Err("A local restore output is required.".into());
     }
@@ -1074,17 +1122,20 @@ pub fn stop(
             .map(py::str_of)
             .unwrap_or_default()
     };
-    if !skip_restore && !target.is_empty() {
+    let follow_default = args.flag("--follow-default");
+    if !follow_default && !args.flag("--skip-restore") && !target.is_empty() {
         route(&target, runner)?;
-    } else if current.contains_key("moduleTag") || current.contains_key("groupName") {
-        // A detached stop can wait behind a select. Recheck the actual
-        // route under the session lock before removing its backing modules.
-        let output = checked(runner, &["pactl", "get-default-sink"])?;
-        if !local_output_name(&output) {
+    } else if !current.is_empty() {
+        // A stop can wait behind a selection. Protect the return route even
+        // when the session borrows discovery and owns no modules.
+        let Some(index) = local_default(runner)? else {
             return Ok((
                 json!({"ok": true, "active": true, "error": "", "restoreName": target}),
                 0,
             ));
+        };
+        if follow_default {
+            move_streams(&index.to_string(), runner)?;
         }
     }
     remove_group(&current, runner)?;
@@ -1210,6 +1261,46 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(reply["active"], false);
         assert!(!state.exists());
+    }
+
+    #[test]
+    fn load_errors_do_not_expose_the_discovery_tag() {
+        use crate::run::Completed;
+
+        struct EchoLoad {
+            timeout: bool,
+        }
+        impl Runner for EchoLoad {
+            fn run(&mut self, argv: &[&str]) -> Result<Completed, String> {
+                match argv {
+                    ["pactl", "list", "modules", "short"] => Ok(Completed::default()),
+                    ["pactl", "load-module", PULSE_MODULE, argument] if self.timeout => {
+                        Err(format!("timeout: {argument}"))
+                    }
+                    ["pactl", "load-module", PULSE_MODULE, argument] => Ok(Completed {
+                        code: 1,
+                        stderr: format!("rejected: {argument}"),
+                        ..Completed::default()
+                    }),
+                    _ => panic!("unexpected command"),
+                }
+            }
+        }
+
+        let dir = Dir::new();
+        let module = dir.0.join("module.so");
+        std::fs::write(&module, b"").unwrap();
+        let state = dir.0.join("state.json");
+        let mut runner = EchoLoad { timeout: false };
+        let (reply, code) = start("", "", &mut runner, &state, &module).unwrap();
+        assert_eq!(code, 1);
+        assert!(
+            reply["error"] == "rejected: [session]",
+            "pactl leaked the tag"
+        );
+        runner.timeout = true;
+        let error = start("", "", &mut runner, &state, &module).unwrap_err();
+        assert!(error == "timeout: [session]", "timeout leaked the tag");
     }
 
     /// The load can fail, or print something that is not an id: the reply

@@ -19,6 +19,7 @@ SINKS = ["pactl", "-f", "json", "list", "sinks"]
 STREAMS = ["pactl", "-f", "json", "list", "sink-inputs"]
 GET_DEFAULT = ["pactl", "get-default-sink"]
 ECHO_DEFAULT = {"echo_default": True}
+LOCAL_SINKS = json.dumps([{"index": 62, "name": "alsa_output.local", "properties": {"device.api": "alsa"}}])
 GROUP_LEFT = "Output changed, but an earlier AirPlay group could not be removed."
 
 
@@ -749,6 +750,8 @@ class AirPlayBridgeTest(unittest.TestCase):
         sinks = [{"index": 70, "name": "raop_sink.a"}, {"index": 71, "name": "raop_sink.b"}]
         self.fakes.queue(
             "pactl",
+            "alsa_output.local",
+            LOCAL_SINKS,
             # The stop's listing answers once the test opens its gate, and
             # lists the select's group if that is loaded by then.
             {"hold": "stop", "group_listing": 88},
@@ -827,6 +830,43 @@ class AirPlayBridgeTest(unittest.TestCase):
 
     # ---- stop and status ---------------------------------------------------
 
+    def test_stopping_borrowed_discovery_keeps_the_return_route_while_playing(self):
+        self.write_state(discovery_state(27, "alsa_output.local", selectedNames=["raop_sink.a"]))
+        self.fakes.queue("pactl", "raop_sink.a")
+        result = self.run_bridge("stop", "--skip-restore")
+        self.assertTrue(reply(result).get("active"), "automatic cleanup lost the borrowed selection")
+        self.fakes.queue("pactl", LOCAL_SINKS, "raop_sink.a", "", ECHO_DEFAULT, "[]")
+        restored = self.run_bridge("select")
+        self.assertEqual(restored.returncode, 0, restored.stdout)
+        self.assertEqual(reply(restored)["target"], "alsa_output.local")
+        self.assertNothingLeft()
+
+    def test_cleanup_requires_a_known_local_default_even_when_a_speaker_is_renamed(self):
+        self.write_state(discovery_state(27, "alsa_output.local", moduleTag="a" * 32))
+        initial = self.saved()
+        for properties in ({"device.api": "raop"}, {"raop.name": "Kitchen"}, None):
+            with self.subTest(properties=properties):
+                sinks = [] if properties is None else [{"index": 63, "name": "kitchen", "properties": properties}]
+                self.fakes.queue("pactl", "kitchen", json.dumps(sinks))
+                result = self.run_bridge("stop", "--skip-restore")
+                self.assertTrue(reply(result).get("active"), "an unknown or renamed AirPlay output lost discovery")
+                self.assertEqual(self.saved(), initial)
+                self.assertNothingLeft()
+
+    def test_follow_default_never_overrides_a_new_selection_and_moves_apps_only_on_local(self):
+        self.write_state(discovery_state(27, "alsa_output.old", selectedNames=["raop_sink.a"]))
+        self.fakes.queue("pactl", "raop_sink.a")
+        active = self.run_bridge("stop", "--follow-default")
+        self.assertTrue(reply(active).get("active"), "automatic routing displaced the new AirPlay selection")
+        self.assertEqual(self.fakes.argvs(), [GET_DEFAULT])
+        streams = json.dumps([{"index": 5, "properties": {"application.name": "Music"}}])
+        self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, streams, "")
+        result = self.run_bridge("stop", "--follow-default")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.fakes.argvs()[1:], [GET_DEFAULT, SINKS, STREAMS, ["pactl", "move-sink-input", "5", "62"]])
+        self.assertFalse(self.state.exists())
+        self.assertNothingLeft()
+
     def test_stop_leaves_a_manually_configured_group_with_the_plugin_prefix(self):
         Path(str(self.state) + ".groups").write_text(json.dumps({"foamy_airplay_group_314158": 91}))
         self.fakes.queue("pactl", "91\tmodule-combine-sink\tsink_name=foamy_airplay_group_314159 sinks=raop_sink.a\n")
@@ -839,11 +879,11 @@ class AirPlayBridgeTest(unittest.TestCase):
             {"groupModuleId": 42, "groupName": "foamy_airplay_group_1", "selectedNames": ["raop_sink.a", "raop_sink.b"]}
         )
         # The listed module has the recorded id and a different name.
-        self.fakes.queue("pactl", "alsa_output.local", "42\tmodule-combine-sink\tsink_name=someone_else\n")
+        self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, "42\tmodule-combine-sink\tsink_name=someone_else\n")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": ""})
-        self.assertEqual(self.fakes.argvs(), [GET_DEFAULT, MODULES])
+        self.assertEqual(self.fakes.argvs(), [GET_DEFAULT, SINKS, MODULES])
         self.assertFalse(self.state.exists())
 
     def test_stop_restores_audio_and_leaves_external_discovery_loaded(self):
@@ -877,10 +917,11 @@ class AirPlayBridgeTest(unittest.TestCase):
             with self.subTest(record=record):
                 before = len(self.fakes.argvs())
                 self.write_state(record)
+                self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS)
                 result = self.run_bridge("stop", "--skip-restore")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": ""})
-                self.assertEqual(self.fakes.argvs()[before:], [], "the stop touched the discovery module")
+                self.assertEqual(self.fakes.argvs()[before:], [GET_DEFAULT, SINKS])
                 self.assertFalse(self.state.exists())
 
     def test_a_record_from_an_earlier_version_works_without_its_owned_flag(self):
@@ -1013,6 +1054,7 @@ class AirPlayBridgeTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIs(reply(result)["active"], True)
                 self.assertEqual(self.saved(), state)
+        self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS)
         self.assertEqual(self.run_bridge("stop", "--skip-restore").returncode, 0)
         self.assertNotIn(["pactl", "unload-module", "31"], self.fakes.argvs())
         self.assertFalse(self.state.exists())
@@ -1219,7 +1261,7 @@ class AirPlayBridgeTest(unittest.TestCase):
     @needs_namespace(RAOP_DIR)
     def test_reused_discovery_id_does_not_confer_ownership(self):
         self.fakes.bind_raop(installed=True)
-        self.fakes.queue("pactl", "", "31\n", "alsa_output.local", "31\tmodule-raop-discover\t\t\n")
+        self.fakes.queue("pactl", "", "31\n", "alsa_output.local", LOCAL_SINKS, "31\tmodule-raop-discover\t\t\n")
         self.fakes.queue("avahi-browse", "")
         self.assertEqual(self.run_bridge("start").returncode, 0)
         result = self.run_bridge("stop", "--skip-restore")
@@ -1235,12 +1277,13 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertNotEqual(self.run_bridge("start").returncode, 0)
         listing = self.loaded_discovery()
         local = "alsa_output.local"
-        self.fakes.queue("pactl", listing, local, listing, {"code": 1, "stderr": "busy"}, local, listing, "")
+        self.fakes.queue("pactl", listing, local, LOCAL_SINKS, listing, {"code": 1, "stderr": "busy"})
         self.assertTrue(reply(self.run_bridge("status"))["active"])
         failed = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(failed.returncode, 1)
         self.assertIn("busy", reply(failed)["error"])
         self.assertTrue(self.state.exists())
+        self.fakes.queue("pactl", local, LOCAL_SINKS, listing, "")
         self.assertEqual(self.run_bridge("stop", "--skip-restore").returncode, 0)
         self.assertEqual(self.fakes.argvs()[-1], ["pactl", "unload-module", "536870916"])
         self.assertFalse(self.state.exists())
@@ -1258,10 +1301,10 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertIn("avahi-browse", reply(result)["error"])
         self.assertIs(reply(result)["active"], True)
         self.assertEqual(self.saved()["restoreName"], "alsa_output.creative")
-        self.fakes.queue("pactl", "alsa_output.creative", self.loaded_discovery(), "")
+        self.fakes.queue("pactl", "alsa_output.local", LOCAL_SINKS, self.loaded_discovery(), "")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.fakes.argvs()[2:], [GET_DEFAULT, MODULES, ["pactl", "unload-module", "536870916"]])
+        self.assertEqual(self.fakes.argvs()[2:], [GET_DEFAULT, SINKS, MODULES, ["pactl", "unload-module", "536870916"]])
         self.assertFalse(self.state.exists())
         self.assertNothingLeft()
 

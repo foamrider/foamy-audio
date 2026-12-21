@@ -240,7 +240,7 @@ def run_leftover():
     if calls != [
         "airplay status",
         "airplay stop --skip-restore",
-        "airplay stop --restore-id 17 --restore-name alsa_output.usb",
+        "airplay stop --follow-default",
         "airplay status",
         "airplay stop --skip-restore",
     ]:
@@ -680,7 +680,7 @@ case "$1 $2" in
   "airplay stop")
     if [ "$(grep -c '^airplay|stop' "$FOAMY_OUT/helper.log")" = 1 ]; then
       hold stop1 || held stop1
-      if [ "$FOAMY_RECHECK_ORDER" = still-playing ]; then
+      if [ "$FOAMY_RECHECK_ORDER" = still-playing ] || [ "$FOAMY_RECHECK_ORDER" = local-during-stop ]; then
         echo '{"ok":true,"active":true,"error":"","restoreName":""}'
         exit 0
       fi
@@ -721,13 +721,13 @@ def run_session_order(order=""):
         expected = ["airplay|status", START, "airplay|status"]
         if order == "disconnect":
             expected = ["airplay|status", START]
-        if order == "still-playing":
+        if order in ("still-playing", "local-during-stop"):
             expected = ["airplay|status", START, STOP]
         if order == "select-failure":
             expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen"]
-        if order.startswith("local"):
+        if order in ("local-first", "local-second"):
             expected.append("airplay|select|--local-name|alsa_output.usb")
-        expected.append(STOP)
+        expected.append("airplay|stop|--follow-default" if order == "local-during-stop" else STOP)
     log = r.out / "helper.log"
     # The teardown's stop runs detached: it can land after qs quit.
     harness.wait_for(lambda: lines(log) == expected and not (r.out / "session").exists(), 5)
@@ -938,6 +938,7 @@ if __name__ == "__main__":
                 "close-second",
                 "disconnect",
                 "still-playing",
+                "local-during-stop",
                 "select-failure",
             )
         ),
