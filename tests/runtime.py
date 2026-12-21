@@ -240,7 +240,7 @@ def run_leftover():
     if calls != [
         "airplay status",
         "airplay stop --skip-restore",
-        "airplay stop --restore-id 17 --restore-name alsa_output.usb",
+        "airplay stop --follow-default",
         "airplay status",
         "airplay stop --skip-restore",
     ]:
@@ -670,15 +670,40 @@ case "$1 $2" in
     esac
     echo "{\\"ok\\":true,\\"active\\":$active,\\"error\\":\\"\\",\\"peers\\":[],\\"selectedNames\\":[]}" ;;
   "airplay select")
-    if [ "$FOAMY_RECHECK_ORDER" = select-failure ]; then
+    case "$FOAMY_RECHECK_ORDER" in
+      local-during-follow|empty-during-follow) hold follow || held follow ;;
+      failure-during-follow|external-during-follow|failure-before-expiry)
+        hold follow || held follow
+        echo '{"ok":false,"error":"Stream no longer exists"}'
+        exit 1 ;;
+    esac
+    if [ "$FOAMY_RECHECK_ORDER" = local-during-select ]; then
+      hold select || held select
+      echo '{"ok":true,"selectedNames":["raop_sink.kitchen"]}'
+      exit 0
+    fi
+    if [ "$FOAMY_RECHECK_ORDER" = select-failure ] || [ "$FOAMY_RECHECK_ORDER" = switch-during-select ]; then
       hold select || held select
       echo '{"ok":false,"error":"Output unavailable"}'
       exit 1
     fi
     echo '{"ok":true,"selectedNames":[]}' ;;
-  "airplay start") : > "$FOAMY_OUT/session"; echo '{"ok":true,"error":"","peers":[]}' ;;
+  "airplay start")
+    : > "$FOAMY_OUT/session"
+    if [ "$FOAMY_RECHECK_ORDER" = failure-during-follow ] || [ "$FOAMY_RECHECK_ORDER" = switch-during-select ]; then
+      echo '{"ok":true,"error":"","peers":[],"selectedNames":["raop_sink.kitchen"]}'
+    else
+      echo '{"ok":true,"error":"","peers":[]}'
+    fi ;;
   "airplay stop")
-    if [ "$(grep -c '^airplay|stop' "$FOAMY_OUT/helper.log")" = 1 ]; then hold stop1 || held stop1; fi
+    if [ "$(grep -c '^airplay|stop' "$FOAMY_OUT/helper.log")" = 1 ]; then
+      hold stop1 || held stop1
+      case "$FOAMY_RECHECK_ORDER" in
+        still-playing|local-during-stop|reopen-during-stop)
+          echo '{"ok":true,"active":true,"error":"","restoreName":""}'
+          exit 0 ;;
+      esac
+    fi
     rm -f "$FOAMY_OUT/session"
     echo '{"ok":true,"error":"","restoreName":""}' ;;
   *) echo '{"ok":false,"error":"fake helper: unexpected call"}'; exit 1 ;;
@@ -713,13 +738,21 @@ def run_session_order(order=""):
     expected = SESSION_CALLS
     if order:
         expected = ["airplay|status", START, "airplay|status"]
-        if order == "disconnect":
+        failed_follow = order in ("failure-during-follow", "external-during-follow", "failure-before-expiry")
+        if failed_follow or order in ("disconnect", "local-during-follow", "empty-during-follow"):
             expected = ["airplay|status", START]
-        if order == "select-failure":
+        if order in ("still-playing", "local-during-stop", "reopen-during-stop"):
+            expected = ["airplay|status", START, STOP]
+        if order in ("select-failure", "local-during-select"):
             expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen"]
-        if order.startswith("local"):
-            expected.append("airplay|select|--local-name|alsa_output.usb")
-        expected.append(STOP)
+        if order == "switch-during-select":
+            expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen|raop_sink.office"]
+        if failed_follow or order in ("local-first", "local-second", "reopen-during-stop", "empty-during-follow"):
+            expected.append("airplay|select|--follow-default")
+        if order == "local-during-follow":
+            expected.extend(["airplay|select|--follow-default"] * 2)
+        follow = failed_follow or order in ("local-during-stop", "local-during-select", "switch-during-select")
+        expected.append("airplay|stop|--follow-default" if follow else STOP)
     log = r.out / "helper.log"
     # The teardown's stop runs detached: it can land after qs quit.
     harness.wait_for(lambda: lines(log) == expected and not (r.out / "session").exists(), 5)
@@ -929,6 +962,16 @@ if __name__ == "__main__":
                 "close-first",
                 "close-second",
                 "disconnect",
+                "still-playing",
+                "local-during-stop",
+                "reopen-during-stop",
+                "local-during-select",
+                "switch-during-select",
+                "local-during-follow",
+                "empty-during-follow",
+                "failure-during-follow",
+                "external-during-follow",
+                "failure-before-expiry",
                 "select-failure",
             )
         ),

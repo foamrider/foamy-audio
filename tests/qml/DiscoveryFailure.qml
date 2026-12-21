@@ -69,7 +69,7 @@ ShellRoot {
     }, commandFailure ? failedStopLaunch : retryScan, "failed start settles without accepting a success payload")
   }
   function failedStopLaunch() {
-    service.stopAirplayDiscovery(null, true)
+    service.stopAirplayDiscovery()
     until(function () {
       return !service.airplayBusy && service.airplayScanState === "error"
     }, Quickshell.env("FOAMY_MODE") === "missing" ? failedHelpLaunch : done, "failed stop launch settles")
@@ -109,7 +109,7 @@ ShellRoot {
     }, retryStop, "closing retries cleanup and a nonzero stop keeps ownership")
   }
   function retryStop() {
-    service.stopAirplayDiscovery(null, true)
+    service.stopAirplayDiscovery()
     until(function () {
       return !service.airplayDiscoveryActive && !service.airplayBusy && service.airplayScanState === "idle"
     }, done, "the next stop succeeds")
