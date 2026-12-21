@@ -256,12 +256,13 @@ Singleton {
     }
     if (Model.isAirplaySink(readySink))
       return
+    airplayMovePending = true
     if (wanted) {
       // Observing another client's switch must never set the default.
       airplayError = ""
       beginAirplayOperation("follow", ["select", "--follow-default"])
     } else
-      stopAirplayDiscovery("--follow-default")
+      stopAirplayDiscovery()
   }
   onNodesChanged: volumeSinkResolveTimer.restart()
 
@@ -474,6 +475,10 @@ Singleton {
   property string airplayScanState: "idle"
   property string airplayError: ""
   property string airplayStopResultState: "idle"
+  // A switch outside the panel may have no saved speaker names. Keep the
+  // move pending until routing succeeds or the session ends.
+  property bool airplayMovePending: false
+  readonly property string airplayStopMode: airplayMovePending ? "--follow-default" : "--skip-restore"
   property var airplayPeers: []
   property var selectedAirplayNames: []
   readonly property bool airplayBusy: airplayOperation !== "" || airplaySelectProc.running
@@ -540,7 +545,8 @@ Singleton {
     // Detached: the shell may be quitting. A status reply on its way now
     // describes the session before this stop.
     airplaySessionGeneration++
-    Quickshell.execDetached(airplayCommand(["stop", "--skip-restore"]))
+    Quickshell.execDetached(airplayCommand(["stop", airplayStopMode]))
+    airplayMovePending = false
     airplaySession = "idle"
     airplayScanTimeout.stop()
     airplayScanState = "idle"
@@ -590,8 +596,7 @@ Singleton {
       return false
     if (Model.isAirplaySink(output))
       return false
-    // A failed move can leave later apps on the speaker until release.
-    stopAirplayDiscovery(output && airplayScanState === "error" && selectedAirplayNames.length ? "--follow-default" : "--skip-restore")
+    stopAirplayDiscovery()
     return true
   }
 
@@ -698,13 +703,13 @@ Singleton {
     advanceAirplaySession()
   }
 
-  function stopAirplayDiscovery(mode = "--skip-restore", resultState = "idle") {
+  function stopAirplayDiscovery(resultState = "idle") {
     if (airplayOperation !== "" || airplayHelperUnavailable)
       return
     airplayScanTimeout.stop()
     airplayStopResultState = resultState
     airplayScanState = "stopping"
-    beginAirplayOperation("stop", ["stop", mode])
+    beginAirplayOperation("stop", ["stop", airplayStopMode])
   }
 
   function applyAirplayStop(code, raw, outputChanged) {
@@ -736,6 +741,7 @@ Singleton {
 
   function clearAirplaySession() {
     airplaySession = "idle"
+    airplayMovePending = false
     selectedAirplayNames = []
     // Changing the peer list also invalidates Firewall Help for the old peers.
     airplayPeers = []
@@ -797,9 +803,10 @@ Singleton {
   }
 
   onRawWirelessAudioSinksChanged: {
-    if (rawWirelessAudioSinks.length > 0 && airplayDiscoveryActive && waitingForReceivers) {
-      airplayScanState = "results"
+    if (rawWirelessAudioSinks.length > 0 && airplayDiscoveryActive) {
       airplayScanTimeout.stop()
+      if (waitingForReceivers)
+        airplayScanState = "results"
     }
   }
 
@@ -859,7 +866,9 @@ Singleton {
     if (failed)
       airplayScanRequested = false
     if (scan === "expired" && wanted && rawWirelessAudioSinks.length === 0) {
-      stopAirplayDiscovery(failed || outputChanged ? "--follow-default" : "--skip-restore", "empty")
+      if (outputChanged)
+        airplayMovePending = true
+      stopAirplayDiscovery("empty")
       return
     }
     if (scan === "scanning" && !failed)
@@ -886,6 +895,7 @@ Singleton {
         console.warn("Foamy Audio AirPlay:", payload.details)
       return
     }
+    airplayMovePending = false
     selectedAirplayNames = payload.selectedNames || []
     airplayScanState = "results"
   }
@@ -910,12 +920,10 @@ Singleton {
     if (!wanted || !airplayDiscoveryActive || rawWirelessAudioSinks.length > 0)
       return
     // A one-shot deadline can fire while the session helper is busy.
-    if (airplayFollowing && airplayScanState === "scanning")
+    if (airplayFollowing)
       airplayScanState = "expired"
-    else if (airplayScanState === "scanning")
-      stopAirplayDiscovery("--skip-restore", "empty")
-    else if (airplayScanState === "error" && selectedAirplayNames.length)
-      stopAirplayDiscovery("--follow-default", "empty")
+    else
+      stopAirplayDiscovery("empty")
   }
 
   Timer {

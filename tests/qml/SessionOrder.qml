@@ -198,7 +198,7 @@ ShellRoot {
     release("follow")
     until(() => !service.airplayBusy, function () {
       eq(service.airplayDiscoveryActive, false, "a deferred stop releases discovery")
-      if (order === "empty-during-follow")
+      if (order === "empty-during-follow" || order === "failure-before-expiry")
         eq(service.airplayScanState, "empty", "the empty-scan deadline survives group cleanup")
       service.sink = null
       finish()
@@ -206,12 +206,24 @@ ShellRoot {
   }
 
   function closeWhileBinding() {
-    if (order === "failure-during-follow" || order === "empty-during-follow") {
+    if (order === "failure-during-follow" || order === "external-during-follow" || order === "failure-before-expiry" || order === "empty-during-follow") {
+      if (order === "external-during-follow") {
+        bindingSink.name = "raop_sink.kitchen"
+        bindingSink.ready = true
+        service.sink = bindingSink
+        eq(service.selectedAirplayNames.length, 0, "a speaker chosen outside the panel has no saved selection")
+      }
       changeDuringRecheck(function () {
         until(() => service.airplaySelecting, function () {
           if (order === "empty-during-follow") {
             service.expireAirplayScan()
             finishHeldFollow()
+          } else if (order === "failure-before-expiry") {
+            release("follow")
+            until(() => !service.airplayBusy && service.airplayScanState === "error", function () {
+              service.expireAirplayScan()
+              finishHeldFollow()
+            }, "the move fails before the scan deadline")
           } else {
             member.demanding = false
             until(() => !service.wanted, finishHeldFollow, "panel closed before the failed move")
