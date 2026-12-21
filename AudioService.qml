@@ -427,8 +427,8 @@ Singleton {
   }
 
   // ---- AirPlay discovery -------------------------------------------------
-  // The popup owns the scan session. PipeWire keeps its discovery module
-  // running after the last popup releases that session.
+  // The popup owns the scan session. A selected AirPlay output keeps it
+  // alive after the last popup closes.
   //
   // One owner: the helper calls that read or change the session (status,
   // start, stop) run one at a time in airplaySessionProc, and each reply
@@ -450,7 +450,7 @@ Singleton {
   //   "start"      a scan
   //   "reconcile"  status after a start that ended without saying whether
   //                it left a session
-  //   "stop"       end the session; the discovery module stays loaded
+  //   "stop"       end the session and release Foamy's discovery module
   property string airplaySession: "idle"
   property string airplayOperation: ""
   readonly property bool airplayDiscoveryActive: airplaySession !== "idle"

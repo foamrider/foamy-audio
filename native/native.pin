@@ -6,6 +6,6 @@ crate native
 binary foamy-audio-helper
 toolchain 1.99.1
 kit 0.18.1
-source 2b70207b52c28c3a61ebb37df0ab7314315544a76e133d27912c115b5d1e2d15
-6fa973d9f16e64a108771821d0d07b0b1baa56148f55ffab8a1d2bda57896ce1  bin/aarch64/foamy-audio-helper
-50a28d08a5096f7adf0fdb998901a9583d18725ead684f495eb42523d565d43f  bin/x86_64/foamy-audio-helper
+source 721a1d12ba6d9032700eb32e1e8edb5e41cb8762e3f2ea97fec746cee7440586
+b1efd4dd4d46368ac877282e480e625cb3afead888798a81dae3d9c5efb5df99  bin/aarch64/foamy-audio-helper
+be8b08224ab60c585a23941106be5a1b586f2756681cccc01d4880e55efbb848  bin/x86_64/foamy-audio-helper
