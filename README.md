@@ -43,6 +43,8 @@ Optional:
   another program already started discovery, Foamy reuses it and leaves
   it running. After a shell crash, Foamy checks the default output at
   startup before ending an unused session.
+  If speakers from an earlier version still appear in the output switcher,
+  sign out and back in once to clear the old discovery module.
 - The bar volume and mute follow the physical output behind a speaker tuning
   or EasyEffects, the same sink the volume keys use. It is re-resolved when
   the output, the PipeWire graph or EasyEffects' output changes; nothing polls.

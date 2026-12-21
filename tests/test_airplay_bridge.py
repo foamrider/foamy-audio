@@ -713,6 +713,34 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.addCleanup(end)
         return process
 
+    def test_teardown_waiting_for_a_selection_keeps_the_new_airplay_output(self):
+        self.write_state(discovery_state(27, "alsa_output.local", moduleTag="a" * 32))
+        sinks = [{"index": 70, "name": "raop_sink.a"}]
+        self.fakes.queue(
+            "pactl",
+            json.dumps(sinks),
+            "alsa_output.local",
+            {"hold": "route"},
+            ECHO_DEFAULT,
+            "[]",
+            ECHO_DEFAULT,
+        )
+        select = self.spawn_bridge("select", "raop_sink.a")
+        wait_until(lambda: ["pactl", "set-default-sink", "raop_sink.a"] in self.fakes.argvs(), "route starts")
+        stop = self.spawn_bridge("stop", "--skip-restore")
+        lock = self.fakes.runtime / "foamy-audio-airplay.lock"
+        wait_until(lambda: stop.poll() is not None or waits_for_lock(stop.pid, lock), "teardown waits for select")
+        self.fakes.release("route")
+        selected = select.communicate(timeout=60)
+        stopped = stop.communicate(timeout=60)
+        self.assertEqual(select.returncode, 0, selected)
+        self.assertEqual(stop.returncode, 0, stopped)
+        self.assertTrue(self.state.exists(), "teardown discarded the session that is now playing")
+        self.assertIs(json.loads(stopped[0])["active"], True)
+        self.assertEqual(self.saved()["selectedNames"], ["raop_sink.a"])
+        self.assertEqual(self.fakes.argvs()[-1], GET_DEFAULT)
+        self.assertNothingLeft()
+
     def test_a_stop_that_overlaps_a_later_select_leaves_its_group(self):
         # A shell reload: the stop the quitting shell started (detached) still
         # runs when the new shell's select starts. Discovery was enabled from
@@ -811,11 +839,11 @@ class AirPlayBridgeTest(unittest.TestCase):
             {"groupModuleId": 42, "groupName": "foamy_airplay_group_1", "selectedNames": ["raop_sink.a", "raop_sink.b"]}
         )
         # The listed module has the recorded id and a different name.
-        self.fakes.queue("pactl", "42\tmodule-combine-sink\tsink_name=someone_else\n")
+        self.fakes.queue("pactl", "alsa_output.local", "42\tmodule-combine-sink\tsink_name=someone_else\n")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(reply(result), {"ok": True, "error": "", "restoreName": ""})
-        self.assertEqual(self.fakes.argvs(), [MODULES])
+        self.assertEqual(self.fakes.argvs(), [GET_DEFAULT, MODULES])
         self.assertFalse(self.state.exists())
 
     def test_stop_restores_audio_and_leaves_external_discovery_loaded(self):
@@ -1191,7 +1219,7 @@ class AirPlayBridgeTest(unittest.TestCase):
     @needs_namespace(RAOP_DIR)
     def test_reused_discovery_id_does_not_confer_ownership(self):
         self.fakes.bind_raop(installed=True)
-        self.fakes.queue("pactl", "", "31\n", "31\tmodule-raop-discover\t\t\n")
+        self.fakes.queue("pactl", "", "31\n", "alsa_output.local", "31\tmodule-raop-discover\t\t\n")
         self.fakes.queue("avahi-browse", "")
         self.assertEqual(self.run_bridge("start").returncode, 0)
         result = self.run_bridge("stop", "--skip-restore")
@@ -1206,7 +1234,8 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.fakes.queue("pactl", "", {"stop_helper": True})
         self.assertNotEqual(self.run_bridge("start").returncode, 0)
         listing = self.loaded_discovery()
-        self.fakes.queue("pactl", listing, listing, {"code": 1, "stderr": "busy"}, listing, "")
+        local = "alsa_output.local"
+        self.fakes.queue("pactl", listing, local, listing, {"code": 1, "stderr": "busy"}, local, listing, "")
         self.assertTrue(reply(self.run_bridge("status"))["active"])
         failed = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(failed.returncode, 1)
@@ -1229,10 +1258,10 @@ class AirPlayBridgeTest(unittest.TestCase):
         self.assertIn("avahi-browse", reply(result)["error"])
         self.assertIs(reply(result)["active"], True)
         self.assertEqual(self.saved()["restoreName"], "alsa_output.creative")
-        self.fakes.queue("pactl", self.loaded_discovery(), "")
+        self.fakes.queue("pactl", "alsa_output.creative", self.loaded_discovery(), "")
         result = self.run_bridge("stop", "--skip-restore")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.fakes.argvs()[2:], [MODULES, ["pactl", "unload-module", "536870916"]])
+        self.assertEqual(self.fakes.argvs()[2:], [GET_DEFAULT, MODULES, ["pactl", "unload-module", "536870916"]])
         self.assertFalse(self.state.exists())
         self.assertNothingLeft()
 

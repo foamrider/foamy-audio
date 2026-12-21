@@ -1017,7 +1017,11 @@ pub fn start(
         let argument = format!("foamy.session={tag}");
         payload.insert("moduleTag".into(), tag.into());
         write_state(path, &payload)?;
-        let result = runner.run(&["pactl", "load-module", PULSE_MODULE, &argument])?;
+        // A timeout or pactl diagnostic can echo the load arguments.
+        let hide_tag = |message: String| message.replace(&argument, "[session]");
+        let result = runner
+            .run(&["pactl", "load-module", PULSE_MODULE, &argument])
+            .map_err(hide_tag)?;
         match (result.code, result.stdout.trim().parse::<u32>()) {
             (0, Ok(id)) => id,
             (code, _) => {
@@ -1026,7 +1030,7 @@ pub fn start(
                 if code == 0 {
                     return refuse("PipeWire returned an invalid AirPlay module id");
                 }
-                let error = last_line(&result, "Could not start AirPlay discovery");
+                let error = hide_tag(last_line(&result, "Could not start AirPlay discovery"));
                 let code = u8::try_from(code).unwrap_or(1);
                 return Ok((json!({"ok": false, "error": error}), code));
             }
@@ -1072,6 +1076,16 @@ pub fn stop(
     };
     if !skip_restore && !target.is_empty() {
         route(&target, runner)?;
+    } else if current.contains_key("moduleTag") || current.contains_key("groupName") {
+        // A detached stop can wait behind a select. Recheck the actual
+        // route under the session lock before removing its backing modules.
+        let output = checked(runner, &["pactl", "get-default-sink"])?;
+        if !local_output_name(&output) {
+            return Ok((
+                json!({"ok": true, "active": true, "error": "", "restoreName": target}),
+                0,
+            ));
+        }
     }
     remove_group(&current, runner)?;
     clean_groups(&current, path, runner)?;

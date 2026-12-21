@@ -76,8 +76,11 @@
 //!   per lowercased service name, the IPv4 record preferred, first-seen order:
 //!   `{name, hostname, address, port, vendor, model}`.
 //! - `stop`: unless `--skip-restore`, route to `--restore-name` or the
-//!   remembered `restoreName` (see routing); remove our group, then the
-//!   pending groups (both below). Unload only a freshly listed discovery
+//!   remembered `restoreName` (see routing). Without a restore, recheck
+//!   the default under the session lock before removing our live modules.
+//!   If the default is AirPlay or unknown, keep the session and include
+//!   `"active":true` in the success reply. Otherwise remove our group, then
+//!   the pending groups (both below). Unload only a freshly listed discovery
 //!   module matching our tag and any recorded id, then clear the state.
 //!   A legacy `owned` flag cannot prove ownership and is dropped.
 //!   Reply `{"ok", "error", "restoreName"}`, exit 0 on success.

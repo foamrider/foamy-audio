@@ -678,7 +678,13 @@ case "$1 $2" in
     echo '{"ok":true,"selectedNames":[]}' ;;
   "airplay start") : > "$FOAMY_OUT/session"; echo '{"ok":true,"error":"","peers":[]}' ;;
   "airplay stop")
-    if [ "$(grep -c '^airplay|stop' "$FOAMY_OUT/helper.log")" = 1 ]; then hold stop1 || held stop1; fi
+    if [ "$(grep -c '^airplay|stop' "$FOAMY_OUT/helper.log")" = 1 ]; then
+      hold stop1 || held stop1
+      if [ "$FOAMY_RECHECK_ORDER" = still-playing ]; then
+        echo '{"ok":true,"active":true,"error":"","restoreName":""}'
+        exit 0
+      fi
+    fi
     rm -f "$FOAMY_OUT/session"
     echo '{"ok":true,"error":"","restoreName":""}' ;;
   *) echo '{"ok":false,"error":"fake helper: unexpected call"}'; exit 1 ;;
@@ -715,6 +721,8 @@ def run_session_order(order=""):
         expected = ["airplay|status", START, "airplay|status"]
         if order == "disconnect":
             expected = ["airplay|status", START]
+        if order == "still-playing":
+            expected = ["airplay|status", START, STOP]
         if order == "select-failure":
             expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen"]
         if order.startswith("local"):
@@ -929,6 +937,7 @@ if __name__ == "__main__":
                 "close-first",
                 "close-second",
                 "disconnect",
+                "still-playing",
                 "select-failure",
             )
         ),

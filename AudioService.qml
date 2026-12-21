@@ -705,8 +705,17 @@ Singleton {
       airplayError = String(payload.error || "Could not stop AirPlay")
       return
     }
-    clearAirplaySession()
     airplayError = ""
+    // The helper saw a selected output after we requested cleanup. Wait
+    // for the next output change instead of issuing the same stop again.
+    if (payload.active === true) {
+      airplaySession = "active"
+      airplayScanState = "results"
+      if (wanted)
+        advanceAirplaySession()
+      return
+    }
+    clearAirplaySession()
     airplayScanState = airplayStopResultState
     // A popup opened during the stop gets its scan now.
     advanceAirplaySession()

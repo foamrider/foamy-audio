@@ -114,9 +114,19 @@ ShellRoot {
     service.sink = bindingSink
     member.demanding = false
     until(() => !service.wanted, function () {
-      if (order === "disconnect") {
-        release("stop1")
+      if (order === "disconnect" || order === "still-playing") {
         service.sink = null
+        if (order === "still-playing")
+          service.sink = bindingSink
+        release("stop1")
+        if (order === "still-playing") {
+          until(() => !service.airplayBusy, function () {
+            eq(service.airplayDiscoveryActive, true, "cleanup preserves the AirPlay session the helper found playing")
+            service.sink = null
+            until(() => !service.airplayBusy && !service.airplayDiscoveryActive, finish, "a later disconnect ends the session")
+          }, "the helper left the session active")
+          return
+        }
         until(() => !service.airplayDiscoveryActive && !service.airplayBusy, finish, "disconnect after close ends the owned session")
         return
       }
