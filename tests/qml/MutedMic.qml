@@ -101,7 +101,7 @@ ShellRoot {
     readonly property bool airplayStopping: false
     readonly property bool airplaySelecting: false
     readonly property real inputPeak: 0
-    readonly property string inputMeterError: ""
+    readonly property bool inputMeterAvailable: false
     readonly property bool showPercentage: true
     readonly property bool saving: false
     readonly property string settingsError: ""

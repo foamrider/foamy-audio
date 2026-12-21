@@ -45,7 +45,7 @@ Panel {
   readonly property bool airplayStopping: AudioService.airplayStopping
   readonly property bool airplaySelecting: AudioService.airplaySelecting
   readonly property real inputPeak: inputPeakMonitor.peak
-  readonly property string inputMeterError: inputPeakMonitor.error
+  readonly property bool inputMeterAvailable: inputPeakMonitor.available
 
   function setOutputVolume(value) {
     AudioService.setOutputVolume(value)
