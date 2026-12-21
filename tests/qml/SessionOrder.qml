@@ -193,7 +193,33 @@ ShellRoot {
     }, "the recheck and requested operations have settled")
   }
 
+  function finishHeldFollow() {
+    release("stop1")
+    release("follow")
+    until(() => !service.airplayBusy, function () {
+      eq(service.airplayDiscoveryActive, false, "a deferred stop releases discovery")
+      if (order === "empty-during-follow")
+        eq(service.airplayScanState, "empty", "the empty-scan deadline survives group cleanup")
+      service.sink = null
+      finish()
+    }, "the held follow and its cleanup have finished")
+  }
+
   function closeWhileBinding() {
+    if (order === "failure-during-follow" || order === "empty-during-follow") {
+      changeDuringRecheck(function () {
+        until(() => service.airplaySelecting, function () {
+          if (order === "empty-during-follow") {
+            service.expireAirplayScan()
+            finishHeldFollow()
+          } else {
+            member.demanding = false
+            until(() => !service.wanted, finishHeldFollow, "panel closed before the failed move")
+          }
+        }, "local observation is pending")
+      })
+      return
+    }
     if (order === "local-during-follow") {
       bindingSink.name = "foamy_airplay_group_123"
       bindingSink.ready = true

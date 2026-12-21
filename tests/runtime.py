@@ -670,9 +670,13 @@ case "$1 $2" in
     esac
     echo "{\\"ok\\":true,\\"active\\":$active,\\"error\\":\\"\\",\\"peers\\":[],\\"selectedNames\\":[]}" ;;
   "airplay select")
-    if [ "$FOAMY_RECHECK_ORDER" = local-during-follow ]; then
-      hold follow || held follow
-    fi
+    case "$FOAMY_RECHECK_ORDER" in
+      local-during-follow|empty-during-follow) hold follow || held follow ;;
+      failure-during-follow)
+        hold follow || held follow
+        echo '{"ok":false,"error":"Stream no longer exists"}'
+        exit 1 ;;
+    esac
     if [ "$FOAMY_RECHECK_ORDER" = local-during-select ]; then
       hold select || held select
       echo '{"ok":true,"selectedNames":["raop_sink.kitchen"]}'
@@ -684,7 +688,13 @@ case "$1 $2" in
       exit 1
     fi
     echo '{"ok":true,"selectedNames":[]}' ;;
-  "airplay start") : > "$FOAMY_OUT/session"; echo '{"ok":true,"error":"","peers":[]}' ;;
+  "airplay start")
+    : > "$FOAMY_OUT/session"
+    if [ "$FOAMY_RECHECK_ORDER" = failure-during-follow ]; then
+      echo '{"ok":true,"error":"","peers":[],"selectedNames":["raop_sink.kitchen"]}'
+    else
+      echo '{"ok":true,"error":"","peers":[]}'
+    fi ;;
   "airplay stop")
     if [ "$(grep -c '^airplay|stop' "$FOAMY_OUT/helper.log")" = 1 ]; then
       hold stop1 || held stop1
@@ -728,17 +738,23 @@ def run_session_order(order=""):
     expected = SESSION_CALLS
     if order:
         expected = ["airplay|status", START, "airplay|status"]
-        if order in ("disconnect", "local-during-follow"):
+        if order in ("disconnect", "local-during-follow", "empty-during-follow", "failure-during-follow"):
             expected = ["airplay|status", START]
         if order in ("still-playing", "local-during-stop", "reopen-during-stop"):
             expected = ["airplay|status", START, STOP]
         if order in ("select-failure", "local-during-select"):
             expected = ["airplay|status", START, "airplay|select|--|raop_sink.kitchen"]
-        if order in ("local-first", "local-second", "reopen-during-stop"):
+        if order in (
+            "local-first",
+            "local-second",
+            "reopen-during-stop",
+            "empty-during-follow",
+            "failure-during-follow",
+        ):
             expected.append("airplay|select|--follow-default")
         if order == "local-during-follow":
             expected.extend(["airplay|select|--follow-default"] * 2)
-        follow = order in ("local-during-stop", "local-during-select")
+        follow = order in ("local-during-stop", "local-during-select", "failure-during-follow")
         expected.append("airplay|stop|--follow-default" if follow else STOP)
     log = r.out / "helper.log"
     # The teardown's stop runs detached: it can land after qs quit.
@@ -954,6 +970,8 @@ if __name__ == "__main__":
                 "reopen-during-stop",
                 "local-during-select",
                 "local-during-follow",
+                "empty-during-follow",
+                "failure-during-follow",
                 "select-failure",
             )
         ),

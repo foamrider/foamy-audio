@@ -478,8 +478,10 @@ Singleton {
   property var selectedAirplayNames: []
   readonly property bool airplayBusy: airplayOperation !== "" || airplaySelectProc.running
   readonly property bool airplayStopping: airplayOperation === "stop" || airplayOperation === "stopWithOutputChange" || airplayScanState === "stopping"
-  readonly property bool airplaySelecting: airplaySelectProc.running || airplayStopping || airplayOperation === "follow" || airplayOperation === "followWithOutputChange"
-  readonly property bool airplayScanning: airplayOperation === "start" || airplayScanState === "scanning" || (wanted && airplayScanRequested && !airplayStopping)
+  readonly property bool airplayFollowing: airplayOperation === "follow" || airplayOperation === "followWithOutputChange"
+  readonly property bool airplaySelecting: airplaySelectProc.running || airplayStopping || airplayFollowing
+  readonly property bool waitingForReceivers: airplayScanState === "scanning" || airplayScanState === "expired"
+  readonly property bool airplayScanning: airplayOperation === "start" || waitingForReceivers || (wanted && airplayScanRequested && !airplayStopping)
 
   onDemandedChanged: {
     if (demanded) {
@@ -524,7 +526,7 @@ Singleton {
     airplayScanTimeout.stop()
     // The search and its empty-scan deadline belong to the popup: once it
     // has closed, an output that is still binding keeps the session.
-    if (airplayScanState === "scanning" && airplayOperation !== "start")
+    if (waitingForReceivers && airplayOperation !== "start")
       airplayScanState = "idle"
     advanceAirplaySession()
   }
@@ -588,7 +590,8 @@ Singleton {
       return false
     if (Model.isAirplaySink(output))
       return false
-    stopAirplayDiscovery()
+    // A failed move can leave later apps on the speaker until release.
+    stopAirplayDiscovery(output && airplayScanState === "error" && selectedAirplayNames.length ? "--follow-default" : "--skip-restore")
     return true
   }
 
@@ -631,14 +634,9 @@ Singleton {
       applyAirplayStop(code, raw, operation === "stopWithOutputChange")
     else if (generation !== airplaySessionGeneration)
       advanceAirplaySession()
-    else if (operation === "follow" || operation === "followWithOutputChange") {
-      applyAirplaySelection(code, raw)
-      if (airplayScanState === "error")
-        airplayScanRequested = false
-      if (operation === "followWithOutputChange")
-        routeReadySink()
-      advanceAirplaySession()
-    } else if (operation === "reconcile")
+    else if (operation === "follow" || operation === "followWithOutputChange")
+      applyAirplayFollow(code, raw, operation === "followWithOutputChange")
+    else if (operation === "reconcile")
       applyAirplayRecovery(code, raw)
     else
       applyAirplayStatus(code, raw, operation === "observeWithOutputChange")
@@ -799,7 +797,7 @@ Singleton {
   }
 
   onRawWirelessAudioSinksChanged: {
-    if (rawWirelessAudioSinks.length > 0 && airplayDiscoveryActive && airplayScanState === "scanning") {
+    if (rawWirelessAudioSinks.length > 0 && airplayDiscoveryActive && waitingForReceivers) {
       airplayScanState = "results"
       airplayScanTimeout.stop()
     }
@@ -853,6 +851,27 @@ Singleton {
       advanceAirplaySession()
   }
 
+  function applyAirplayFollow(code, raw, outputChanged) {
+    // Following a local output does not complete the popup's receiver scan.
+    var scan = airplayScanState
+    applyAirplaySelection(code, raw)
+    var failed = airplayScanState === "error"
+    if (failed)
+      airplayScanRequested = false
+    if (scan === "expired" && wanted && rawWirelessAudioSinks.length === 0) {
+      stopAirplayDiscovery(failed || outputChanged ? "--follow-default" : "--skip-restore", "empty")
+      return
+    }
+    if (scan === "scanning" && !failed)
+      airplayScanState = "scanning"
+    if (outputChanged)
+      routeReadySink()
+    if (wanted)
+      advanceAirplaySession()
+    else
+      reconcileClosedSelection()
+  }
+
   function applyAirplaySelection(code, raw) {
     var payload = parseAirplayPayload(raw)
     if (code !== 0 || payload.ok !== true) {
@@ -887,13 +906,22 @@ Singleton {
     }
   }
 
+  function expireAirplayScan() {
+    if (!wanted || !airplayDiscoveryActive || rawWirelessAudioSinks.length > 0)
+      return
+    // A one-shot deadline can fire while the session helper is busy.
+    if (airplayFollowing && airplayScanState === "scanning")
+      airplayScanState = "expired"
+    else if (airplayScanState === "scanning")
+      stopAirplayDiscovery("--skip-restore", "empty")
+    else if (airplayScanState === "error" && selectedAirplayNames.length)
+      stopAirplayDiscovery("--follow-default", "empty")
+  }
+
   Timer {
     id: airplayScanTimeout
     interval: 8000
-    onTriggered: {
-      if (root.airplayScanState === "scanning" && root.rawWirelessAudioSinks.length === 0)
-        root.stopAirplayDiscovery("--skip-restore", "empty")
-    }
+    onTriggered: root.expireAirplayScan()
   }
 
   // ---- Firewall help (Settings → Troubleshooting) -------------------------
