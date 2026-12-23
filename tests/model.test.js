@@ -53,6 +53,10 @@ test("headphones: description suffix, properties, BlueZ device; a Bluetooth spea
 
   assert.equal(Model.isHeadphones(trackedGamingSink), true)
 
+  // Gaming headsets can expose a generic speaker port on both routes.
+  for (const sink of [gamingHeadset, liveGamingSink, trackedGamingSink])
+    assert.equal(Model.isHeadphones(sink, [], { headphones: false }), true)
+
   const jabraSink = {
     name: "bluez_output.02_00_00_00_00_01.1",
     description: "Jabra Evolve3 85",
@@ -66,6 +70,7 @@ test("headphones: description suffix, properties, BlueZ device; a Bluetooth spea
 
   assert.equal(Model.bluetoothSinkMatchesDevice(jabraSink, jabraDevice), true)
   assert.equal(Model.isHeadphones(jabraSink, [jabraDevice]), true)
+  assert.equal(Model.isHeadphones({ description: jabraDevice.deviceName }, [jabraDevice], { headphones: false }), true)
 
   const bluetoothSpeaker = {
     address: "11:22:33:44:55:66",
@@ -79,6 +84,32 @@ test("headphones: description suffix, properties, BlueZ device; a Bluetooth spea
 
   assert.equal(Model.isHeadphones(bluetoothSpeakerSink, [bluetoothSpeaker]), false)
   assert.equal(Model.bluetoothDeviceForSink(bluetoothSpeakerSink, [bluetoothSpeaker]), bluetoothSpeaker)
+})
+
+test("active output ports change labels and icons without replacing gaming or Bluetooth roles", () => {
+  const node = { description: "Built-in Audio Analog Stereo" }
+  const headphones = { headphones: true, label: "Headphones" }
+  const line = { headphones: false, label: "Line Out" }
+  const paired = [{ deviceName: "Studio", icon: "audio-headset" }]
+  const wired = { name: "alsa_output.pci", description: "Studio Display" }
+  assert.equal(Model.isHeadphones(wired, paired, line), false)
+  assert.equal(Model.isHeadphones({ ...wired, description: "Gaming Speakers" }, [], line), false)
+  assert.equal(Model.isHeadphones(node, [], headphones), true)
+  assert.equal(Model.isHeadphones({ description: "Headphones" }, [], line), false)
+  assert.equal(Model.isHeadphones({ description: "Astro A50 Chat" }, [], line), true)
+  assert.equal(Model.isHeadphones({ name: "bluez_output.headset" }, [], line), true)
+  assert.equal(Model.isHeadphones({ description: "Headphones" }, [], {}), true)
+  assert.equal(Model.portLabel("Analog Stereo", line), "Analog Stereo · Line Out")
+  assert.equal(Model.portLabel("USB Headphones", headphones), "USB Headphones")
+  assert.equal(Model.portLabel("Audio", { label: "junk\nport" }), "Audio")
+  assert.equal(Model.portLabel("Audio", { label: "x".repeat(129) }), "Audio")
+})
+
+test("the volume icon distinguishes silent headphones from a quiet or muted output", () => {
+  assert.equal(Model.outputGlyph(0, false, true), "\ueee8")
+  assert.equal(Model.outputGlyph(0.01, false, true), "\u{F02CB}")
+  assert.equal(Model.outputGlyph(0.5, true, true), "\ueee8")
+  assert.equal(Model.outputGlyph(0.5, false, false), "\uf027")
 })
 
 test("AirPlay sinks: raop nodes are detected and named by room", () => {

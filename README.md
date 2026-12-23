@@ -48,6 +48,9 @@ Optional:
 - The bar volume and mute follow the physical output behind a speaker tuning
   or EasyEffects, the same sink the volume keys use. It is re-resolved when
   the output, the PipeWire graph or EasyEffects' output changes; nothing polls.
+- On Omarchy 4.6.2, outputs with multiple ports show the active port.
+  The icon follows that port except for Game/Chat and Bluetooth devices,
+  which keep their headset detection. At zero volume the bar shows silence.
 - Nodes a platform's audio processing adds are hidden, and a
   virtual default input (EasyEffects, a platform microphone mapping) gets
   volume and mute through `wpctl`, like the stock panel.
