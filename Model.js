@@ -396,35 +396,52 @@ function airplayRoomLabel(node) {
   return "AirPlay speaker"
 }
 
-function isHeadphones(node, bluetoothDevices) {
+function portLabel(label, port) {
+  if (!port || typeof port.label !== "string" || port.label.length > 128) return label
+  var name = port.label.trim()
+  if (!name || /[\r\n\t\u2028\u2029]/.test(name) || label.toLowerCase().includes(name.toLowerCase())) return label
+  return label + " · " + name
+}
+
+function outputGlyph(volume, muted, headphones) {
+  if (muted || !(volume > 0)) return "\ueee8"
+  if (headphones) return "\u{F02CB}"
+  if (volume >= 0.67) return "\uf028"
+  if (volume >= 0.34) return "\uf027"
+  return "\uf026"
+}
+
+function wiredSink(node, props) {
+  return /^alsa_output[.]/.test(node.name || props["node.name"] || "") || props["device.api"] === "alsa"
+}
+
+function isHeadphones(node, bluetoothDevices, port) {
   if (!node) return false
   var p = nodeProps(node)
-  var description = String(node.description || p["node.description"] || "")
-
-  // Gaming headsets expose their routing role in the node description even
-  // when Quickshell has not made the extended PipeWire properties available.
-  if (/\s(?:game|gaming|chat)$/i.test(description)) return true
-
   var blob = String([
     node.name, node.description, node.nickname,
-    p["device.icon-name"] || "",
-    p["device.product.name"] || "",
-    p["device.profile-set"] || "",
-    p["device.profile.name"] || "",
-    p["device.profile.description"] || "",
-    p["node.description"] || "",
-    p["node.nick"] || ""
+    p["device.icon-name"],
+    p["device.product.name"],
+    p["device.profile-set"],
+    p["device.profile.name"],
+    p["device.profile.description"],
+    p["node.description"],
+    p["node.nick"]
   ].join(" ")).toLowerCase()
-  if (blob.indexOf("headphone") !== -1
-    || blob.indexOf("headset") !== -1
-    || blob.indexOf("earbud") !== -1
-    || blob.indexOf("earphone") !== -1
-    || blob.indexOf("airpod") !== -1
-    || /\b(?:game|gaming|chat)\b/.test(blob)) return true
+  // Game/Chat endpoints and Bluetooth profiles can report a generic speaker port.
+  if (/\b(?:game|gaming|chat)\b/.test(blob)) return true
+  // A paired device name can be a substring of an unrelated ALSA sink.
+  var hasPort = port && typeof port.headphones === "boolean"
+  if (hasPort && wiredSink(node, p)) return port.headphones
+  var device = bluetoothDeviceForSink(node, bluetoothDevices)
+  var bluetooth = device || /^bluez[._]/.test(node.name || "") || p["device.api"] === "bluez5"
+    || p["api.bluez5.address"] || p["bluez5.address"]
+  if (hasPort && !bluetooth) return port.headphones
+  if (/headphone|headset|earbud|earphone|airpod/.test(blob)) return true
 
   // PipeWire often labels a Bluetooth headset only by product name. Match its
   // BlueZ address and use the semantic icon instead of guessing from branding.
-  return bluetoothDeviceIsHeadset(bluetoothDeviceForSink(node, bluetoothDevices))
+  return bluetoothDeviceIsHeadset(device)
 }
 
 function friendlyStreamLabel(label) {
@@ -576,6 +593,8 @@ if (typeof module !== "undefined") {
     uniqueAirplaySinks: uniqueAirplaySinks,
     cleanAirplayLabel: cleanAirplayLabel,
     airplayRoomLabel: airplayRoomLabel,
+    portLabel: portLabel,
+    outputGlyph: outputGlyph,
     isHeadphones: isHeadphones,
     friendlyStreamLabel: friendlyStreamLabel,
     streamLabelKey: streamLabelKey,
