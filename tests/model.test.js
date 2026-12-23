@@ -53,6 +53,10 @@ test("headphones: description suffix, properties, BlueZ device; a Bluetooth spea
 
   assert.equal(Model.isHeadphones(trackedGamingSink), true)
 
+  // Gaming headsets can expose a generic speaker port on both routes.
+  for (const sink of [gamingHeadset, liveGamingSink, trackedGamingSink])
+    assert.equal(Model.isHeadphones(sink, [], { headphones: false }), true)
+
   const jabraSink = {
     name: "bluez_output.02_00_00_00_00_01.1",
     description: "Jabra Evolve3 85",
@@ -89,6 +93,7 @@ test("active output ports change labels and icons without replacing gaming or Bl
   const paired = [{ deviceName: "Studio", icon: "audio-headset" }]
   const wired = { name: "alsa_output.pci", description: "Studio Display" }
   assert.equal(Model.isHeadphones(wired, paired, line), false)
+  assert.equal(Model.isHeadphones({ ...wired, description: "Gaming Speakers" }, [], line), false)
   assert.equal(Model.isHeadphones(node, [], headphones), true)
   assert.equal(Model.isHeadphones({ description: "Headphones" }, [], line), false)
   assert.equal(Model.isHeadphones({ description: "Astro A50 Chat" }, [], line), true)

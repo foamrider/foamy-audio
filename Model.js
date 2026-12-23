@@ -418,6 +418,20 @@ function wiredSink(node, props) {
 function isHeadphones(node, bluetoothDevices, port) {
   if (!node) return false
   var p = nodeProps(node)
+  var hasPort = port && typeof port.headphones === "boolean"
+  if (hasPort) {
+    // Game/Chat routes can report a speaker port. A product name alone is ambiguous.
+    var role = /(?:^|\s)(?:game|gaming|chat)$/i
+    if (role.test(node.description) || role.test(p["node.description"])
+      || p["device.profile-set"] === "usb-gaming-headset.conf") return true
+    // A paired device name can be a substring of an unrelated ALSA sink.
+    if (wiredSink(node, p)) return port.headphones
+  }
+  var device = bluetoothDeviceForSink(node, bluetoothDevices)
+  var bluetooth = device || /^bluez[._]/.test(node.name || "") || p["device.api"] === "bluez5"
+    || p["api.bluez5.address"] || p["bluez5.address"]
+  if (hasPort && !bluetooth) return port.headphones
+
   var blob = String([
     node.name, node.description, node.nickname,
     p["device.icon-name"],
@@ -428,16 +442,7 @@ function isHeadphones(node, bluetoothDevices, port) {
     p["node.description"],
     p["node.nick"]
   ].join(" ")).toLowerCase()
-  // Game/Chat endpoints and Bluetooth profiles can report a generic speaker port.
-  if (/\b(?:game|gaming|chat)\b/.test(blob)) return true
-  // A paired device name can be a substring of an unrelated ALSA sink.
-  var hasPort = port && typeof port.headphones === "boolean"
-  if (hasPort && wiredSink(node, p)) return port.headphones
-  var device = bluetoothDeviceForSink(node, bluetoothDevices)
-  var bluetooth = device || /^bluez[._]/.test(node.name || "") || p["device.api"] === "bluez5"
-    || p["api.bluez5.address"] || p["bluez5.address"]
-  if (hasPort && !bluetooth) return port.headphones
-  if (/headphone|headset|earbud|earphone|airpod/.test(blob)) return true
+  if (/headphone|headset|earbud|earphone|airpod|\b(?:game|gaming|chat)\b/.test(blob)) return true
 
   // PipeWire often labels a Bluetooth headset only by product name. Match its
   // BlueZ address and use the semantic icon instead of guessing from branding.
