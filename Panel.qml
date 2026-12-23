@@ -38,7 +38,8 @@ Panel {
   readonly property bool inputMuted: AudioService.inputMuted
   readonly property bool anyAudible: AudioService.anyAudible
   readonly property bool airplayActive: AudioService.airplayActive
-  readonly property string outputLabel: !sink ? "" : airplayActive ? airplayRoomLabel(sink) : Model.nodeLabel(sink)
+  readonly property string outputName: !sink ? "" : airplayActive ? airplayRoomLabel(sink) : Model.nodeLabel(sink)
+  readonly property string outputLabel: !sink || airplayActive ? outputName : sinkLabel(sink)
   readonly property string airplayScanState: AudioService.airplayScanState
   readonly property string airplayError: AudioService.airplayError
   readonly property bool airplayScanning: AudioService.airplayScanning
@@ -142,6 +143,17 @@ Panel {
     var label = node ? Model.nodeLabel(node) : ""
     return label === "Unknown" ? FoamyI18n.t(label) : label
   }
+  // The shared port monitor arrived in 4.6.2. Earlier supported shells
+  // provide only PipeWire node metadata and Bluetooth device information.
+  function sinkPort(node) {
+    return typeof PulseAudio === "undefined" ? null : PulseAudio.portFor(volumeTarget("sink", node))
+  }
+  function sinkLabel(node) {
+    return Model.portLabel(nodeLabel(node), sinkPort(node))
+  }
+  function headphones(node) {
+    return Model.isHeadphones(volumeTarget("sink", node), AudioService.bluetoothDevices, sinkPort(node))
+  }
   function airplayRoomLabel(node) {
     if (node && String(node.name).indexOf("foamy_airplay_group_") === 0)
       return FoamyI18n.t("AirPlay group")
@@ -162,6 +174,8 @@ Panel {
   function rowLabel(kind, node) {
     if (!node)
       return ""
+    if (kind === "sink")
+      return sinkLabel(node)
     return kind === "stream" ? streamLabel(node) : kind === "wireless" ? airplayRoomLabel(node) : nodeLabel(node)
   }
   function rowIcon(kind, node) {
@@ -171,7 +185,7 @@ Panel {
       return node && nodeMuted(node) ? "volume-x" : "app-window"
     if (kind === "wireless" || Model.isAirplaySink(node))
       return "airplay"
-    return Model.isHeadphones(node, AudioService.bluetoothDevices) ? "headphones" : "speaker"
+    return headphones(node) ? "headphones" : "speaker"
   }
   function isSelected(kind, node) {
     if (!node)
@@ -312,7 +326,7 @@ Panel {
       settings: root.editingSettings,
       language: FoamyI18n.language,
       leader: member.isLeader,
-      output: root.outputLabel,
+      output: root.outputName,
       input: root.source ? Model.nodeLabel(root.source) : "",
       volume: root.outputVolume,
       inputVolume: AudioService.inputVolume,
@@ -370,23 +384,7 @@ Panel {
     // nf-md-cast_audio_variant
     if (airplayActive)
       return "\u{F1749}"
-    // The Waybar pulseaudio glyph set; the Material speaker icons render smaller.
-    // Muted or no output.
-    if (!sink || !sink.audio || outputMuted)
-      return "\ueee8"
-    // nf-md-headphones
-    if (Model.isHeadphones(sink, AudioService.bluetoothDevices))
-      return "\u{F02CB}"
-    // nf-fa-volume_up
-    if (outputVolume >= 0.67)
-      return "\uf028"
-    // nf-fa-volume_down
-    if (outputVolume >= 0.34)
-      return "\uf027"
-    // nf-fa-volume_off
-    if (outputVolume > 0)
-      return "\uf026"
-    return "\ueee8"
+    return Model.outputGlyph(outputVolume, !hasOutput || outputMuted, headphones(sink))
   }
 
   implicitWidth: button.implicitWidth
